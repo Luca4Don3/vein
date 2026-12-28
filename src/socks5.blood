@@ -1,0 +1,300 @@
+namespace vein
+
+@derive(Copy) pub struct Greeting {
+    pub end: u64
+    pub no_auth: bool
+    pub user_pass: bool
+}
+
+pub enum GreetingResult { NeedMore, Bad, Ok(Greeting) }
+
+pub fn parse_greeting(buf: [u8]) -> GreetingResult {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != 5 {
+        return .Bad
+    }
+    let n = buf[1].to_u64()
+    if n == 0 || n > 16 {
+        return .Bad
+    }
+    if buf.len() < 2 + n {
+        return .NeedMore
+    }
+    let no_auth = false
+    let user_pass = false
+    for i in 0..n {
+        let m = buf[2 + i]
+        if m == 0 { no_auth = true }
+        if m == 2 { user_pass = true }
+    }
+    .Ok(Greeting { end: 2 + n, no_auth: no_auth, user_pass: user_pass })
+}
+
+pub enum UserPassResult { NeedMore, Bad, Ok(UserPass) }
+
+pub struct UserPass {
+    pub user: str
+    pub pass: str
+    pub consumed: u64
+}
+
+pub fn parse_userpass(buf: [u8]) -> UserPassResult {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != 1 {
+        return .Bad
+    }
+    let ulen = buf[1].to_u64()
+    if ulen == 0 || buf.len() < 2 + ulen + 1 {
+        return if buf.len() < 2 + ulen + 1 { .NeedMore } else { .Bad }
+    }
+    let plen_at = 2 + ulen
+    let plen = buf[plen_at].to_u64()
+    if plen == 0 || buf.len() < plen_at + 1 + plen {
+        return if buf.len() < plen_at + 1 + plen { .NeedMore } else { .Bad }
+    }
+    .Ok(UserPass {
+        user: bytes_text(buf[2..2 + ulen]),
+        pass: bytes_text(buf[(plen_at + 1)..(plen_at + 1 + plen)]),
+        consumed: plen_at + 1 + plen,
+    })
+}
+
+/// A parsed CONNECT-style SOCKS5 request.
+pub struct SocksRequest {
+    pub cmd: u8
+    pub host: str
+    pub port: u16
+    pub ip: Option<std.sys.IpAddr>
+    pub consumed: u64
+}
+
+pub enum RequestResult { NeedMore, Bad, Ok(SocksRequest) }
+
+pub fn parse_request(buf: [u8]) -> RequestResult {
+    if buf.len() < 4 {
+        return .NeedMore
+    }
+    if buf[0] != 5 {
+        return .Bad
+    }
+    let cmd = buf[1]
+    let atyp = buf[3]
+    if atyp == 1 {
+        if buf.len() < 10 {
+            return .NeedMore
+        }
+        let ip = std.sys.Ipv4Addr.from_octets([buf[4], buf[5], buf[6], buf[7]])
+        .Ok(SocksRequest {
+            cmd: cmd,
+            host: ip.text(),
+            port: ((buf[8].to_u16()) << 8) | buf[9].to_u16(),
+            ip: .Some(.V4(ip)),
+            consumed: 10,
+        })
+    } else if atyp == 4 {
+        if buf.len() < 22 {
+            return .NeedMore
+        }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ])
+        .Ok(SocksRequest {
+            cmd: cmd,
+            host: ip.text(),
+            port: ((buf[20].to_u16()) << 8) | buf[21].to_u16(),
+            ip: .Some(.V6(ip)),
+            consumed: 22,
+        })
+    } else if atyp == 3 {
+        let n = buf[4].to_u64()
+        if n == 0 {
+            return .Bad
+        }
+        if buf.len() < 5 + n + 2 {
+            return .NeedMore
+        }
+        let at = 5 + n
+        .Ok(SocksRequest {
+            cmd: cmd,
+            host: bytes_text(buf[5..at]),
+            port: ((buf[at].to_u16()) << 8) | buf[(at + 1)].to_u16(),
+            ip: .None,
+            consumed: at + 2,
+        })
+    } else {
+        .Bad
+    }
+}
+
+/// The two-byte method-selection reply from a SOCKS5 server.
+pub fn parse_method(buf: [u8]) -> Option<u8> {
+    if buf.len() >= 2 && buf[0] == 5 {
+        .Some(buf[1])
+    } else {
+        .None
+    }
+}
+
+@derive(Copy) pub struct ConnectReply {
+    pub code: u8
+    pub consumed: u64
+}
+
+pub enum ReplyResult { NeedMore, Bad, Ok(ConnectReply) }
+
+pub fn parse_connect_reply(buf: [u8]) -> ReplyResult {
+    if buf.len() < 5 {
+        return .NeedMore
+    }
+    if buf[0] != 5 {
+        return .Bad
+    }
+    let code = buf[1]
+    let atyp = buf[3]
+    if atyp == 1 {
+        if buf.len() < 10 { .NeedMore } else { .Ok(ConnectReply { code: code, consumed: 10 }) }
+    } else if atyp == 4 {
+        if buf.len() < 22 { .NeedMore } else { .Ok(ConnectReply { code: code, consumed: 22 }) }
+    } else if atyp == 3 {
+        if buf.len() < 5 { .NeedMore } else {
+            let n = buf[4].to_u64()
+            if buf.len() < 5 + n + 2 { .NeedMore } else { .Ok(ConnectReply { code: code, consumed: 5 + n + 2 }) }
+        }
+    } else {
+        .Bad
+    }
+}
+
+pub fn greeting_reply(auth_required: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push(if auth_required { 2 } else { 0 })
+    out
+}
+
+pub fn userpass_reply(ok: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1)
+    out.push(if ok { 0 } else { 1 })
+    out
+}
+
+pub fn reply(code: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push(code)
+    out.push(0)
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out
+}
+
+pub fn client_greeting(auth: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push(1)
+    out.push(if auth { 2 } else { 0 })
+    out
+}
+
+pub fn client_auth(user: str, pass: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1)
+    out.push(user.len().to_u8())
+    for i in 0..user.len() { out.push(user.byte(i)) }
+    out.push(pass.len().to_u8())
+    for i in 0..pass.len() { out.push(pass.byte(i)) }
+    out
+}
+
+pub fn client_request(host: str, port: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push(1)
+    out.push(0)
+    if parse_ip(host) is .Some(ip) {
+        match ip {
+            .V4(v4) => {
+                out.push(1)
+                let o = v4.octets()
+                out.push(o[0])
+                out.push(o[1])
+                out.push(o[2])
+                out.push(o[3])
+            },
+            .V6(v6) => {
+                out.push(4)
+                let o = v6.octets()
+                for i in 0..16 { out.push(o[i]) }
+            },
+        }
+    } else {
+        out.push(3)
+        let n = if host.len() > 255 { 255 } else { host.len() }
+        out.push(n.to_u8())
+        for i in 0..n { out.push(host.byte(i)) }
+    }
+    out.push((port >> 8).to_u8())
+    out.push((port & 255).to_u8())
+    out
+}
+
+test "server greeting and request parsing" {
+    let g = parse_greeting([5, 1, 0])
+    let .Ok(greet) = g else { assert false; return }
+    assert greet.no_auth && !greet.user_pass
+    assert greet.end == 3
+    assert parse_greeting([5, 1]) is .NeedMore
+    assert parse_greeting([4, 1, 0]) is .Bad
+}
+
+test "ipv4 domain and ipv6 requests" {
+    let v4 = parse_request([5, 1, 0, 1, 93, 184, 216, 34, 1, 187])
+    let .Ok(r1) = v4 else { assert false; return }
+    assert r1.host == "93.184.216.34"
+    assert r1.port == 443
+    assert r1.ip is .Some(_)
+    let name = std.bytes.of_str("example.com")
+    let buf: Vec<u8> = [5, 1, 0, 3, 11]
+    for b in name { buf.push(b) }
+    buf.push(0)
+    buf.push(80)
+    let d = parse_request(buf)
+    let .Ok(r2) = d else { assert false; return }
+    assert r2.host == "example.com"
+    assert r2.port == 80
+    assert r2.ip is .None
+    assert r2.consumed == 18
+}
+
+test "client handshake and reply parsing" {
+    let hello = client_greeting(false)
+    assert hello.len() == 3 && hello[2] == 0
+    let req = client_request("example.com", 443)
+    assert req.len() == 18
+    assert req[3] == 3 && req[4] == 11
+    let rep = parse_connect_reply([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    let .Ok(done) = rep else { assert false; return }
+    assert done.code == 0 && done.consumed == 10
+    assert parse_method([5, 0]) is .Some(0)
+    assert parse_method([5]) is .None
+}
+
+test "username pass sub-negotiation" {
+    let b = client_auth("alice", "s3cret")
+    let p = parse_userpass(b)
+    let .Ok(up) = p else { assert false; return }
+    assert up.user == "alice"
+    assert up.pass == "s3cret"
+    assert up.consumed == b.len()
+}

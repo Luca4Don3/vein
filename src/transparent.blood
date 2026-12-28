@@ -1,0 +1,91 @@
+namespace vein
+
+/// Read the original destination of a TPROXY-accepted socket.
+priv fn getsockname_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+    let sa = std.os.SockAddrIn { len: 16, family: 2, port: 0, addr: 0, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let ok = try { std.os.Libc.getsockname(fd, mut sa, mut len)?; true } catch { std.os.Errno { code: _ } => false }
+    if !ok { return .None }
+    let decoded = try { .Some(std.os.sockaddr_decode(sa, len.len)?) } catch { std.os.Errno { code: _ } => .None }
+    decoded
+}
+
+/// Decode the little-endian sockaddr_in returned by SO_ORIGINAL_DST.
+pub fn decode_original_v4(raw: u64) -> Option<std.sys.SocketAddr> {
+    let family = (raw & 0xffff).to_u32()
+    if family != 2 {
+        return .None
+    }
+    let port_be = ((raw >> 16) & 0xffff).to_u32().to_u16()
+    let addr_be = ((raw >> 32) & 0xffff_ffff).to_u32()
+    let ip = std.sys.Ipv4Addr.from_bits(addr_be.swap_bytes())
+    .Some(std.sys.SocketAddr.v4(ip, port_be.swap_bytes()))
+}
+
+priv fn getsockopt_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+    let value = std.os.SockValue { bytes: [0u8; 128] }
+    let len = std.os.SockLen { len: 128 }
+    let ok = try { std.os.Libc.getsockopt(fd, 0, 80, mut value, mut len)?; true } catch { std.os.Errno { code: _ } => false }
+    if !ok || len.len < 8 {
+        return .None
+    }
+    decode_original_v4(value.load_u64_le(0))
+}
+
+/// Original destination for either transparent mode.
+pub fn original_dst(fd: i32, kind: InKind) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+    if kind is .Tproxy {
+        getsockname_addr(fd)
+    } else if kind is .Redirect {
+        getsockopt_addr(fd)
+    } else {
+        .None
+    }
+}
+
+/// Create a Linux TPROXY listener: IP_TRANSPARENT must be set before bind.
+pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let raw = std.os.into_raw(move fd)
+    let ok = true
+    let configured = try {
+        std.os.Libc.setsockopt(raw, 1, 2, std.os.SockOpt { value: 1 }, 4)?
+        std.os.Libc.setsockopt(raw, 0, 19, std.os.SockOpt { value: 1 }, 4)?
+        true
+    } catch { std.os.Errno { code: _ } => false }
+    if !configured { ok = false }
+    if ok {
+        let encoded = std.os.sockaddr_encode(addr)
+        let bound = try { std.os.Libc.bind(raw, encoded.0, encoded.1)?; true } catch { std.os.Errno { code: _ } => false }
+        if !bound { ok = false }
+    }
+    if ok {
+        let listening = try { std.os.Libc.listen(raw, 128)?; true } catch { std.os.Errno { code: _ } => false }
+        if !listening { ok = false }
+    }
+    if !ok {
+        close_raw(raw)
+        fail std.sys.io(std.sys.IoKind.Invalid, "tproxy")
+    }
+    std.os.from_raw(raw)
+}
+
+test "original destination decode" {
+    let port_field: u64 = 443u16.swap_bytes().to_u64()
+    let addr_field: u64 = 0x5db8d822u32.swap_bytes().to_u64()
+    let raw: u64 = 2 | (port_field << 16) | (addr_field << 32)
+    let .Some(got) = decode_original_v4(raw) else { assert false; return }
+    assert got.port() == 443
+    assert got.text() == "93.184.216.34:443"
+    assert decode_original_v4(10) is .None
+}
+
+/// The peer address of an accepted socket.
+pub fn peer_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+    let sa = std.os.SockAddrIn { len: 16, family: 2, port: 0, addr: 0, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let ok = try { std.os.Libc.getpeername(fd, mut sa, mut len)?; true } catch { std.os.Errno { code: _ } => false }
+    if !ok { return .None }
+    let decoded = try { .Some(std.os.sockaddr_decode(sa, len.len)?) } catch { std.os.Errno { code: _ } => .None }
+    decoded
+}

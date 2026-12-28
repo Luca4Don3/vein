@@ -1,0 +1,127 @@
+namespace vein
+
+@derive(Copy) pub enum OutKind { Direct, Reject, Socks5, Http }
+
+pub fn OutKind.name(k: OutKind) -> str {
+    match k {
+        .Direct => "direct",
+        .Reject => "reject",
+        .Socks5 => "socks5",
+        .Http => "http",
+    }
+}
+
+pub struct Outbound {
+    pub name: str
+    pub kind: OutKind
+    pub server: str
+    pub port: u16
+    pub user: str
+    pub pass: str
+}
+
+/// A normalized proxy destination.
+pub struct Dest {
+    pub host: str
+    pub port: u16
+    pub ip: Option<std.sys.IpAddr>,
+    pub literal: bool,
+}
+
+pub fn Dest.from_host(raw: str, port: u16) -> Dest {
+    let host = ascii_lower(raw.trim())
+    if parse_ip(host) is .Some(addr) {
+        Dest { host: addr.text(), port: port, ip: .Some(addr), literal: true }
+    } else {
+        Dest { host: host, port: port, ip: .None, literal: false }
+    }
+}
+
+pub fn Dest.key(d: Dest) -> str {
+    "${d.host}:${d.port}"
+}
+
+pub fn dest_for_socks(host: str, port: u16, ip: Option<std.sys.IpAddr>) -> Dest {
+    let normalized = Dest.from_host(host, port)
+    if ip is .Some(value) {
+        Dest { host: normalized.host, port: port, ip: .Some(value), literal: true }
+    } else {
+        normalized
+    }
+}
+
+priv fn has_name(outs: Vec<Outbound>, name: str) -> bool {
+    for o in outs {
+        if o.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Convert config entries and append the built-in direct/reject actions.
+pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
+    let outs: Vec<Outbound> = []
+    for c in cfgs {
+        let kind = match ascii_lower(c.kind.trim()) {
+            "direct" => OutKind.Direct,
+            "reject" => OutKind.Reject,
+            "socks5" => OutKind.Socks5,
+            "http" => OutKind.Http,
+            _ => OutKind.Reject,
+        }
+        outs.push(Outbound {
+            name: c.name.clone(),
+            kind: kind,
+            server: c.server.clone(),
+            port: c.port,
+            user: c.username.clone(),
+            pass: c.pass.clone(),
+        })
+    }
+    if !has_name(outs, "direct") {
+        outs.push(Outbound { name: "direct".clone(), kind: .Direct, server: "".clone(), port: 0, user: "".clone(), pass: "".clone() })
+    }
+    if !has_name(outs, "reject") {
+        outs.push(Outbound { name: "reject".clone(), kind: .Reject, server: "".clone(), port: 0, user: "".clone(), pass: "".clone() })
+    }
+    outs
+}
+
+pub fn find_outbound(outs: Vec<Outbound>, name: str) -> Option<Outbound> {
+    for o in outs {
+        if o.name == name {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+test "built-ins are appended and findable" {
+    let cfgs: Vec<OutboundCfg> = [
+        OutboundCfg { name: "proxy", kind: "socks5", server: "127.0.0.1", port: 1080 },
+        OutboundCfg { name: "web", kind: "http", server: "127.0.0.1", port: 8080, username: "u", pass: "p" },
+    ]
+    let outs = build_outbounds(cfgs)
+    assert outs.len() == 4
+    let .Some(p) = find_outbound(outs, "proxy") else { assert false; return }
+    assert p.kind is .Socks5 && p.port == 1080
+    let .Some(w) = find_outbound(outs, "web") else { assert false; return }
+    assert w.kind is .Http && w.user == "u"
+    assert find_outbound(outs, "direct") is .Some(_)
+    assert find_outbound(outs, "reject") is .Some(_)
+    assert find_outbound(outs, "missing") is .None
+}
+
+test "dest normalization" {
+    let d = Dest.from_host("Example.COM", 443)
+    assert d.host == "example.com"
+    assert d.literal == false
+    assert d.ip is .None
+    let ip = Dest.from_host("93.184.216.34", 80)
+    assert ip.literal == true
+    assert ip.host == "93.184.216.34"
+    let v6 = Dest.from_host("2001:db8::1", 53)
+    assert v6.literal == true
+    assert v6.host == "2001:db8::1"
+}

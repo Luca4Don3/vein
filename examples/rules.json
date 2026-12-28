@@ -1,0 +1,38 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19095",
+  "inbounds": [
+    {
+      "name": "block",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 17895
+    }
+  ],
+  "outbounds": [],
+  "geoip": {
+    "local": "geoip/local.txt"
+  },
+  "rules": [
+    {
+      "kind": "domain_suffix",
+      "value": "blocked.test",
+      "outbound": "reject"
+    },
+    {
+      "kind": "geoip",
+      "value": "local",
+      "outbound": "reject"
+    },
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

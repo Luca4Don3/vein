@@ -1,0 +1,30 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19100",
+  "inbounds": [
+    {
+      "name": "src",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 17900
+    }
+  ],
+  "outbounds": [],
+  "rules": [
+    {
+      "kind": "src_ip_cidr",
+      "value": "127.0.0.1/32",
+      "outbound": "reject"
+    },
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

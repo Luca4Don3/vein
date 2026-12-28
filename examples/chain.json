@@ -1,0 +1,37 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19092",
+  "inbounds": [
+    {
+      "name": "chain",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 17892
+    }
+  ],
+  "outbounds": [
+    {
+      "name": "up",
+      "kind": "socks5",
+      "server": "127.0.0.1",
+      "port": 17891
+    }
+  ],
+  "rules": [
+    {
+      "kind": "ip_cidr",
+      "value": "127.0.0.1/32",
+      "outbound": "up"
+    },
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

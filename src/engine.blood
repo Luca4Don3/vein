@@ -1,0 +1,422 @@
+namespace vein
+
+pub const TOKEN_LISTENER: u64 = 1 << 63
+pub const TOKEN_DNS: u64 = 1 << 62
+pub const TOKEN_DNS_SERVER: u64 = 1 << 61
+pub const HANDSHAKE_MAX: u64 = 16384
+/// One handshake read. Kept small so the 4 KiB inbuf is enough for the common
+/// SOCKS/HTTP head and only grows for genuinely large ones.
+pub const HANDSHAKE_READ: u64 = 4096
+/// One relay read. This is the low-water mark of to_up/to_client, so an idle
+/// long-lived connection keeps 8 KiB per direction instead of the 16 KiB a
+/// 16 KiB read would reserve on an empty buffer.
+pub const RELAY_READ: u64 = 8192
+
+@derive(Copy) pub enum InKind { Socks5, Http, Mixed, Tproxy, Redirect, Api }
+
+@derive(Copy) pub enum Phase {
+    Greeting
+    SocksAuth
+    SocksRequest
+    HttpRequest
+    TproxySniff
+    Connecting
+    UpSocksHello
+    UpSocksAuth
+    UpSocksRequest
+    UpHttp
+    Relay
+    ApiRead
+    ApiWrite
+    Closing
+}
+
+pub struct Listener {
+    pub fd: i32,
+    pub kind: InKind,
+    pub name: str,
+    pub user: str,
+    pub pass: str,
+}
+
+pub struct Stats {
+    pub accepted: u64,
+    pub active: u64,
+    pub rejected: u64,
+    pub failed: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub by_out: Map<str, u64>,
+}
+
+pub struct Session {
+    pub id: u64,
+    pub client: i32,
+    pub upstream: i32,
+    pub in_kind: InKind,
+    pub phase: Phase,
+    pub dest: Dest,
+    pub out: Option<Outbound>,
+    pub matched: str,
+    pub src_ip: Option<std.sys.IpAddr>,
+    pub auth_user: str,
+    pub auth_pass: str,
+    pub inbuf: std.bytes.Bytes,
+    pub hs_in: std.bytes.Bytes,
+    pub to_up: std.bytes.Bytes,
+    pub to_client: std.bytes.Bytes,
+    pub pending: std.bytes.Bytes,
+    pub head_out: std.bytes.Bytes,
+    pub client_eof: bool,
+    pub upstream_eof: bool,
+    pub client_reg: bool,
+    pub upstream_reg: bool,
+    pub is_forward: bool,
+    pub established: bool,
+    pub close_after_flush: bool,
+    pub connect_deadline: u64,
+    pub sniff_deadline: u64,
+    pub last_ms: u64,
+}
+
+pub struct Server {
+    pub cfg: Config,
+    pub rules: RuleSet,
+    pub outbounds: Vec<Outbound>,
+    pub listeners: Vec<Listener>,
+    pub sessions: Map<u64, Session>,
+    pub dns: DnsService,
+    pub resolve_cache: Map<str, str>,
+    pub next_id: u64,
+    pub stats: Stats,
+    pub buffer: u64,
+}
+
+pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> Session {
+    let phase = match kind {
+        .Socks5 | .Mixed => Phase.Greeting,
+        .Http => Phase.HttpRequest,
+        .Tproxy | .Redirect => Phase.TproxySniff,
+        .Api => Phase.ApiRead,
+    }
+    Session {
+        id: id,
+        client: client,
+        upstream: -1,
+        in_kind: kind,
+        phase: phase,
+        dest: Dest { host: "".clone(), port: 0, ip: .None, literal: false },
+        out: .None,
+        matched: "".clone(),
+        src_ip: .None,
+        auth_user: user.clone(),
+        auth_pass: pass.clone(),
+        inbuf: std.bytes.Bytes.with_capacity(4096),
+        hs_in: std.bytes.Bytes.new(),
+        to_up: std.bytes.Bytes.new(),
+        to_client: std.bytes.Bytes.new(),
+        pending: std.bytes.Bytes.new(),
+        head_out: std.bytes.Bytes.new(),
+        client_eof: false,
+        upstream_eof: false,
+        client_reg: false,
+        upstream_reg: false,
+        is_forward: false,
+        established: false,
+        close_after_flush: false,
+        connect_deadline: 0,
+        sniff_deadline: 0,
+        last_ms: 0,
+    }
+}
+
+test "new sessions allocate buffers on demand" {
+    let s = Session.new(1, -1, .Mixed, "".clone(), "".clone())
+    assert s.inbuf.cap() == 4096
+    assert s.hs_in.cap() == 0
+    assert s.to_up.cap() == 0
+    assert s.to_client.cap() == 0
+    assert s.pending.cap() == 0
+    assert s.head_out.cap() == 0
+}
+
+pub fn listener_kind(text: str) -> InKind {
+    let k = ascii_lower(text.trim())
+    if k == "socks5" { .Socks5 } else if k == "http" { .Http } else if k == "tproxy" { .Tproxy } else if k == "redirect" { .Redirect } else { .Mixed }
+}
+
+/// Bytes still usable before the handshake cap is reached.
+pub fn handshake_room(filled: u64) -> u64 {
+    if filled < HANDSHAKE_MAX { HANDSHAKE_MAX - filled } else { 0 }
+}
+
+/// Read budget for one handshake step: at most HANDSHAKE_READ bytes.
+pub fn handshake_read(filled: u64) -> u64 {
+    let room = handshake_room(filled)
+    if room > HANDSHAKE_READ { HANDSHAKE_READ } else { room }
+}
+
+priv fn new_stats() -> Stats {
+    Stats { accepted: 0, active: 0, rejected: 0, failed: 0, up_bytes: 0, down_bytes: 0, by_out: Map.new() }
+}
+
+pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { ConfigError, std.sys.IoError } {
+    let rules = build_rules(cfg.rules, move geo, "direct")?
+    let outbounds = build_outbounds(cfg.outbounds)
+    let dns = open(cfg.dns, cfg.timeouts.dns_ms)?
+    let listeners: Vec<Listener> = []
+    for ib in cfg.inbounds {
+        let addr = inbound_addr(ib)?
+        let kind = listener_kind(ib.kind)
+        let fd = if kind is .Tproxy { open_tproxy(addr)? } else { std.sys.Net.listen(addr, std.sys.ListenOptions {})? }
+        let raw = std.os.into_raw(move fd)
+        if !set_nonblocking_raw(raw) {
+            close_raw(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, ib.name.clone())
+        }
+        let idx = listeners.len()
+        if !watch(mut poll, raw, TOKEN_LISTENER | idx, std.sys.Interest.of(.Readable)) {
+            close_raw(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, ib.name.clone())
+        }
+        listeners.push(Listener {
+            fd: raw,
+            kind: listener_kind(ib.kind),
+            name: ib.name.clone(),
+            user: ib.username.clone(),
+            pass: ib.pass.clone(),
+        })
+    }
+    if cfg.api.len() > 0 {
+        let .Some(addr) = parse_hostport(cfg.api) else { fail ConfigError { msg: "bad api address: ${cfg.api}" } }
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let raw = std.os.into_raw(move fd)
+        if !set_nonblocking_raw(raw) {
+            close_raw(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "api")
+        }
+        let idx = listeners.len()
+        if !watch(mut poll, raw, TOKEN_LISTENER | idx, std.sys.Interest.of(.Readable)) {
+            close_raw(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "api")
+        }
+        listeners.push(Listener { fd: raw, kind: .Api, name: "api".clone(), user: "".clone(), pass: "".clone() })
+    }
+    if dns.enabled {
+        if !watch(mut poll, dns.fd, TOKEN_DNS_SERVER, std.sys.Interest.of(.Readable)) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "dns")
+        }
+    }
+    let buffer = std.num.clamp(cfg.timeouts.buffer_kib, 8, 1024) * 1024
+    Server {
+        cfg: cfg,
+        rules: rules,
+        outbounds: outbounds,
+        listeners: listeners,
+        sessions: Map.new(),
+        dns: dns,
+        resolve_cache: Map.new(),
+        next_id: 1,
+        stats: new_stats(),
+        buffer: buffer,
+    }
+}
+
+priv fn token_of(id: u64, upstream: bool) -> u64 {
+    (id << 1) | if upstream { 1 } else { 0 }
+}
+
+priv fn client_interest(s: Session, cap: u64) -> std.sys.Interest {
+    let readable = if s.phase is .Closing | .ApiWrite { false } else {
+        if s.client_eof { false } else {
+            if s.phase is .Relay {
+                s.to_up.len() < cap
+            } else if s.phase is .Connecting | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+                s.pending.len() < cap
+            } else {
+                s.inbuf.len() < HANDSHAKE_MAX
+            }
+        }
+    }
+    let writable = s.to_client.len() > 0
+    let empty = std.sys.Interest.empty()
+    let with_r = if readable { empty.union(std.sys.Interest.of(.Readable)) } else { empty }
+    if writable { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
+}
+
+priv fn upstream_interest(s: Session, cap: u64) -> std.sys.Interest {
+    if s.upstream < 0 || s.upstream_eof {
+        return std.sys.Interest.empty()
+    }
+    let readable = if s.phase is .Relay | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+        s.to_client.len() < cap
+    } else {
+        false
+    }
+    let writable = s.to_up.len() > 0 || s.phase is .Connecting
+    let empty = std.sys.Interest.empty()
+    let with_r = if readable { empty.union(std.sys.Interest.of(.Readable)) } else { empty }
+    if writable { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
+}
+
+pub fn sync_interest(mut poll: std.sys.Poller, mut s: Session, cap: u64) needs { std.sys.Poll } {
+    let ci = client_interest(s, cap)
+    if ci.is_empty() {
+        if s.client_reg {
+            unwatch(mut poll, s.client)
+            s.client_reg = false
+        }
+    } else if !s.client_reg {
+        s.client_reg = watch(mut poll, s.client, token_of(s.id, false), ci)
+    } else {
+        let _ = rewatch(mut poll, s.client, token_of(s.id, false), ci)
+    }
+    if s.upstream >= 0 {
+        let ui = upstream_interest(s, cap)
+        if ui.is_empty() {
+            if s.upstream_reg {
+                unwatch(mut poll, s.upstream)
+                s.upstream_reg = false
+            }
+        } else if !s.upstream_reg {
+            s.upstream_reg = watch(mut poll, s.upstream, token_of(s.id, true), ui)
+        } else {
+            let _ = rewatch(mut poll, s.upstream, token_of(s.id, true), ui)
+        }
+    }
+}
+
+pub fn close_fds(mut poll: std.sys.Poller, s: Session) needs { std.sys.Poll, std.sys.Net } {
+    if s.client_reg { unwatch(mut poll, s.client) }
+    close_raw(s.client)
+    if s.upstream >= 0 {
+        if s.upstream_reg { unwatch(mut poll, s.upstream) }
+        close_raw(s.upstream)
+    }
+}
+
+pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
+    let held = srv.sessions.remove(id)
+    if held is .Some(s) {
+        close_fds(mut poll, s)
+        if srv.stats.active > 0 { srv.stats.active -= 1 }
+    }
+}
+
+priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if idx >= srv.listeners.len() { return }
+    let fd = srv.listeners[idx].fd
+    let kind = srv.listeners[idx].kind
+    let user = srv.listeners[idx].user.clone()
+    let pass = srv.listeners[idx].pass.clone()
+    loop {
+        let l = std.os.from_raw(fd)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { kind: _, path: _ } => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let raw = std.os.into_raw(move client)
+        if !set_nonblocking_raw(raw) {
+            close_raw(raw)
+            continue
+        }
+        let id = srv.next_id
+        srv.next_id += 1
+        let sess = Session.new(id, raw, kind, user, pass)
+        sess.last_ms = now_ms()
+        if peer_addr(raw) is .Some(peer) { sess.src_ip = .Some(peer.ip()) }
+        if kind is .Tproxy | .Redirect {
+            let .Some(orig) = original_dst(raw, kind) else {
+                close_raw(raw)
+                continue
+            }
+            let ip = orig.ip()
+            sess.dest = Dest.from_host(ip.text(), orig.port())
+            sess.dest.ip = .Some(ip)
+            sess.dest.literal = true
+            sess.sniff_deadline = sess.last_ms + 200
+        }
+        let ok = watch(mut poll, raw, token_of(id, false), std.sys.Interest.of(.Readable))
+        if !ok {
+            close_raw(raw)
+            continue
+        }
+        sess.client_reg = true
+        srv.stats.accepted += 1
+        srv.stats.active += 1
+        srv.sessions.insert(id, sess)
+    }
+}
+
+pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.os.Libc } {
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(500_000_000))?
+            .None
+        } catch { err => .Some(err) }
+        match failed {
+            .Some(err) => return err,
+            .None => (),
+        }
+        for i in 0..ready.len() {
+            let raw = ready[i].token.raw
+            let readable = ready[i].readable
+            let writable = ready[i].writable
+            let dead = ready[i].hangup || ready[i].error
+            if raw & TOKEN_LISTENER != 0 {
+                accept_all(mut srv, mut poll, raw & (TOKEN_LISTENER - 1))
+            } else if raw & TOKEN_DNS_SERVER != 0 {
+                if srv.dns.enabled { on_listen(mut srv.dns, mut poll) }
+            } else if raw & TOKEN_DNS != 0 {
+                if srv.dns.enabled {
+                    on_upstream_reply(mut srv.dns, mut poll, raw & (TOKEN_DNS - 1))
+                }
+            } else {
+                handle_session(mut srv, mut poll, raw, readable, writable, dead)
+            }
+        }
+        expire_sessions(mut srv, mut poll)
+        if srv.dns.enabled {
+            expire(mut srv.dns, mut poll, now_ms())
+        }
+    }
+}
+
+priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    let id = raw >> 1
+    let is_upstream = (raw & 1) == 1
+    let held = srv.sessions.remove(id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    let keep = if is_upstream {
+        on_upstream(mut srv, mut poll, mut s, readable, writable, dead)
+    } else {
+        on_client(mut srv, mut poll, mut s, readable, writable, dead)
+    }
+    if keep {
+        sync_interest(mut poll, mut s, srv.buffer)
+        srv.sessions.insert(id, s)
+    } else {
+        close_fds(mut poll, s)
+        if srv.stats.active > 0 { srv.stats.active -= 1 }
+    }
+}
+
+pub fn Phase.name(p: Phase) -> str {
+    match p {
+        .Greeting => "greeting",
+        .SocksAuth => "socks_auth",
+        .SocksRequest => "socks_req",
+        .HttpRequest => "http_req",
+        .TproxySniff => "sniff",
+        .Connecting => "connecting",
+        .UpSocksHello => "up_socks_hello",
+        .UpSocksAuth => "up_socks_auth",
+        .UpSocksRequest => "up_socks_req",
+        .UpHttp => "up_http",
+        .Relay => "relay",
+        .ApiRead => "api_read",
+        .ApiWrite => "api_write",
+        .Closing => "closing",
+    }
+}

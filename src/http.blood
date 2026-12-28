@@ -1,0 +1,290 @@
+namespace vein
+
+@derive(Copy) pub enum HttpKind { Connect, Forward }
+
+pub struct HttpRequest {
+    pub kind: HttpKind
+    pub host: str
+    pub port: u16
+    pub head_len: u64
+    pub rewritten: Vec<u8>
+}
+
+pub enum HttpResult { NeedMore, Bad, Ok(HttpRequest) }
+
+priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    let i = from
+    while i <= last {
+        let hit = true
+        for k in 0..needle.len() {
+            if hay[i + k] != needle[k] {
+                hit = false
+                break
+            }
+        }
+        if hit {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn header_end(buf: [u8]) -> Option<u64> {
+    if find_bytes(buf, [13, 10, 13, 10], 0) is .Some(at) {
+        .Some(at + 4)
+    } else {
+        .None
+    }
+}
+
+/// Split `host:port`, `[v6]:port`, or a bare host.
+pub fn split_authority(text: str, default_port: u16) -> Option<(str, u16)> {
+    let s = text.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    if s.byte(0) == '[' {
+        let close = try { s.find("]")? } catch { std.NotFound { .. } => return .None }
+        let host = s[1..close].clone()
+        let port = if close + 1 < s.len() && s.byte(close + 1) == ':' {
+            let p = parse_port(s[(close + 2)..]) ?? 0
+            if p == 0 { return .None }
+            p
+        } else {
+            default_port
+        }
+        if parse_ip(host) is .Some(_) {
+            .Some((host, port))
+        } else {
+            .None
+        }
+    } else {
+        let colon = try { s.find(":")? } catch { std.NotFound { .. } => return .Some((s.clone(), default_port)) }
+        if s[(colon + 1)..].contains(":") {
+            return .None
+        }
+        let host = s[0..colon].clone()
+        let port = parse_port(s[(colon + 1)..]) ?? 0
+        if host.len() == 0 || port == 0 {
+            .None
+        } else {
+            .Some((host, port))
+        }
+    }
+}
+
+priv fn parse_forward_target(target: str) -> Option<(str, u16, str)> {
+    if !starts_with_ignore_ascii(target, "http://") {
+        return .None
+    }
+    let rest = target[7..]
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0..slash].clone()
+    let path = if slash == rest.len() { "/".clone() } else { rest[slash..].clone() }
+    let .Some(pair) = split_authority(authority, 80) else { return .None }
+    .Some((pair.0, pair.1, path))
+}
+
+pub fn parse_http_request(buf: [u8]) -> HttpResult {
+    let .Some(end) = header_end(buf) else { return .NeedMore }
+    let head_len = end
+    let head = buf[0..(end - 4)]
+    let .Some(first_crlf) = find_bytes(buf, [13, 10], 0) else { return .Bad }
+    let line = bytes_text(buf[0..first_crlf]).trim()
+    let first_space = try { line.find(" ")? } catch { std.NotFound { .. } => return .Bad }
+    let method = line[0..first_space].clone()
+    let rest = line[(first_space + 1)..]
+    let second_space = try { rest.find(" ")? } catch { std.NotFound { .. } => return .Bad }
+    let target = rest[0..second_space].clone()
+    if method.len() == 0 || target.len() == 0 {
+        return .Bad
+    }
+    if eq_ignore_ascii(method, "CONNECT") {
+        let .Some(pair) = split_authority(target, 443) else { return .Bad }
+        if pair.1 == 0 {
+            return .Bad
+        }
+        .Ok(HttpRequest { kind: .Connect, host: pair.0, port: pair.1, head_len: head_len, rewritten: [] })
+    } else {
+        let .Some(parsed) = parse_forward_target(target) else { return .Bad }
+        let out = std.bytes.Bytes.with_capacity(head_len + 32)
+        out.push_str(method)
+        out.push_byte(' ')
+        out.push_str(parsed.2)
+        out.push_byte(' ')
+        out.push_str("HTTP/1.1")
+        out.push_bytes([13, 10])
+        let headers = bytes_text(head[(first_crlf + 2)..])
+        for line in headers.lines() {
+            let t = line.trim()
+            if t.len() == 0 { continue }
+            if starts_with_ignore_ascii(t, "proxy-authorization:") || starts_with_ignore_ascii(t, "proxy-connection:") { continue }
+            out.push_str(t)
+            out.push_str("\r\n")
+        }
+        out.push_str("Connection: close\r\n\r\n")
+        .Ok(HttpRequest {
+            kind: .Forward,
+            host: parsed.0,
+            port: parsed.1,
+            head_len: head_len,
+            rewritten: out.into_vec(),
+        })
+    }
+}
+
+@derive(Copy) pub struct HttpReply {
+    pub status: u16
+    pub consumed: u64
+}
+
+pub enum HttpReplyResult { NeedMore, Bad, Ok(HttpReply) }
+
+pub fn parse_http_response(buf: [u8]) -> HttpReplyResult {
+    let .Some(end) = header_end(buf) else { return .NeedMore }
+    let head = buf[0..(end - 4)]
+    let .Some(first_crlf) = find_bytes(buf, [13, 10], 0) else { return .Bad }
+    let line = bytes_text(buf[0..first_crlf]).trim()
+    if !starts_with_ignore_ascii(line, "HTTP/") {
+        return .Bad
+    }
+    let space = try { line.find(" ")? } catch { std.NotFound { .. } => return .Bad }
+    let rest = line[(space + 1)..]
+    let s_end = if rest.len() >= 3 { 3 } else { rest.len() }
+    let code = std.num.parse_u64(rest[0..s_end]) ?? 0
+    if code < 100 || code > 999 {
+        return .Bad
+    }
+    .Ok(HttpReply { status: code.to_u16(), consumed: end })
+}
+
+pub fn connect_response(ok: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    if ok {
+        out.push_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+    } else {
+        out.push_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    out.into_vec()
+}
+
+pub fn error_response(code: u16, reason: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(code.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    out.into_vec()
+}
+
+pub fn basic_auth(user: str, pass: str) -> str {
+    let raw = "$user:$pass"
+    let bytes = std.bytes.of_str(raw)
+    std.enc.base64_str(bytes, .Standard)
+}
+
+pub fn upstream_connect(host: str, port: u16, user: str, pass: str) -> Vec<u8> {
+    let authority = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("CONNECT ")
+    out.push_str(authority)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\nProxy-Connection: keep-alive\r\n")
+    if user.len() > 0 {
+        out.push_str("Proxy-Authorization: Basic ")
+        out.push_str(basic_auth(user, pass))
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+test "CONNECT request parses" {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str("Q09OTkVDVCBleGFtcGxlLmNvbTo0NDMgSFRUUC8xLjENCkhvc3Q6IGV4YW1wbGUuY29tOjQ0Mw0KUHJveHktQ29ubmVjdGlvbjoga2VlcC1hbGl2ZQ0KDQo="), .Standard)?
+    let r = parse_http_request(raw)
+    let .Ok(req) = r else { assert false; return }
+    assert req.kind is .Connect
+    assert req.host == "example.com"
+    assert req.port == 443
+    assert req.head_len == raw.len()
+    assert req.rewritten.len() == 0
+}
+
+test "plain forward request is rewritten to origin form" {
+    let raw = std.bytes.of_str("GET http://example.com/a?b=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\n")
+    let r = parse_http_request(raw)
+    let .Ok(req) = r else { assert false; return }
+    assert req.kind is .Forward
+    assert req.host == "example.com"
+    assert req.port == 80
+    let text = std.bytes.to_str(req.rewritten)?
+    assert text.starts_with("GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\n")
+    assert text.ends_with("Connection: close\r\n\r\n")
+}
+
+test "authority parsing handles ports and brackets" {
+    let .Some(a) = split_authority("example.com:8443", 80) else { assert false; return }
+    assert a.0 == "example.com" && a.1 == 8443
+    let .Some(b) = split_authority("example.com", 80) else { assert false; return }
+    assert b.1 == 80
+    let .Some(c) = split_authority("[::1]:9000", 80) else { assert false; return }
+    assert c.0 == "::1" && c.1 == 9000
+    assert split_authority("::1:9000", 80) is .None
+}
+
+test "upstream CONNECT carries basic auth" {
+    let req = upstream_connect("example.com", 443, "alice", "s3cret")
+    let text = std.bytes.to_str(req)?
+    assert text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n")
+    assert text.contains("Proxy-Authorization: Basic YWxpY2U6czNjcmV0\r\n")
+}
+
+test "upstream response status" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 Connection established\r\nX: y\r\n\r\nleftover")
+    let r = parse_http_response(raw)
+    let .Ok(rep) = r else { assert false; return }
+    assert rep.status == 200
+    assert rep.consumed == raw.len() - 8
+}
+
+/// The `Proxy-Authorization` header value, if present.
+pub fn proxy_authorization(buf: [u8]) -> Option<str> {
+    let text = bytes_text(buf)
+    for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "proxy-authorization:") {
+            let value = t[20..].trim()
+            if value.len() > 0 {
+                return .Some(value.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn auth_required() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"vein\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    out.into_vec()
+}
+
+test "upstream CONNECT authorization is parseable" {
+    let req = upstream_connect("example.com", 443, "alice", "s3cret")
+    let .Some(got) = proxy_authorization(req) else { assert false; return }
+    assert got == "Basic YWxpY2U6czNjcmV0"
+}
+
+test "headerless CONNECT response parses" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+    let r = parse_http_response(raw)
+    let .Ok(rep) = r else { assert false; return }
+    assert rep.status == 200
+    assert rep.consumed == raw.len()
+}

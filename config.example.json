@@ -1,0 +1,123 @@
+{
+  "log_level": "info",
+  "api": "127.0.0.1:9090",
+  "inbounds": [
+    {
+      "name": "mixed",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 7890,
+      "username": "",
+      "pass": ""
+    },
+    {
+      "name": "transparent",
+      "kind": "redirect",
+      "listen": "0.0.0.0",
+      "port": 7891
+    }
+  ],
+  "outbounds": [
+    {
+      "name": "direct",
+      "kind": "direct"
+    },
+    {
+      "name": "reject",
+      "kind": "reject"
+    },
+    {
+      "name": "corp",
+      "kind": "socks5",
+      "server": "10.0.0.2",
+      "port": 1080,
+      "username": "user",
+      "pass": "change-me"
+    },
+    {
+      "name": "lab",
+      "kind": "http",
+      "server": "10.0.0.3",
+      "port": 8080,
+      "username": "",
+      "pass": ""
+    }
+  ],
+  "geoip": {
+    "cn": "geoip/cn.txt",
+    "local": "geoip/private.txt"
+  },
+  "rules": [
+    {
+      "kind": "src_ip_cidr",
+      "value": "10.0.0.0/8",
+      "outbound": "direct"
+    },
+    {
+      "kind": "domain_suffix",
+      "value": "corp.example.com",
+      "outbound": "corp"
+    },
+    {
+      "kind": "domain_keyword",
+      "value": "blocked",
+      "outbound": "reject"
+    },
+    {
+      "kind": "domain_suffix",
+      "value": "cn",
+      "outbound": "direct"
+    },
+    {
+      "kind": "geoip",
+      "value": "cn",
+      "outbound": "direct"
+    },
+    {
+      "kind": "ip_cidr",
+      "value": "10.0.0.0/8",
+      "outbound": "direct",
+      "no_resolve": true
+    },
+    {
+      "kind": "dst_port",
+      "value": "25",
+      "outbound": "reject"
+    },
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "corp"
+    }
+  ],
+  "dns": {
+    "listen": "127.0.0.1",
+    "port": 5354,
+    "servers": [
+      "223.5.5.5:53",
+      "1.1.1.1:53"
+    ],
+    "rules": [
+      {
+        "kind": "domain_suffix",
+        "value": "corp.example.com",
+        "server": "10.0.0.53:53"
+      },
+      {
+        "kind": "domain_suffix",
+        "value": "cn",
+        "server": "223.5.5.5:53"
+      }
+    ],
+    "hosts": {
+      "router.lan": "93.184.216.34"
+    },
+    "cache": true
+  },
+  "timeouts": {
+    "connect_ms": 8000,
+    "idle_ms": 300000,
+    "dns_ms": 3000,
+    "buffer_kib": 64
+  }
+}

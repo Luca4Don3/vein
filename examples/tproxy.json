@@ -1,0 +1,24 @@
+{
+  "log_level": "debug",
+  "inbounds": [
+    {
+      "name": "tproxy",
+      "kind": "tproxy",
+      "listen": "0.0.0.0",
+      "port": 17901
+    }
+  ],
+  "outbounds": [],
+  "rules": [
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

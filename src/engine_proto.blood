@@ -1,0 +1,429 @@
+namespace vein
+
+pub fn resolve_addr(host: str, port: u16, mut cache: Map<str, str>) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if parse_ip(host) is .Some(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    if cache.get_view(host) is .Some(text) {
+        if parse_ip(text) is .Some(ip) {
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    let list = try { std.sys.Dns.resolve(host)? } catch { _ => [] }
+    for text in list {
+        if parse_ip(text) is .Some(ip) {
+            cache.insert(host.clone(), text.clone())
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    .None
+}
+
+priv fn queue_client_error(mut s: Session, code: u16, socks_code: u8) {
+    if s.in_kind is .Http {
+        s.to_client.push_bytes(error_response(code, "Bad Gateway"))
+    } else if s.in_kind is .Socks5 {
+        s.to_client.push_bytes(reply(socks_code))
+    }
+}
+
+/// Move bytes that arrived during the handshake or sniff into `pending`, which
+/// the relay replays to the upstream untouched.
+pub fn stage_inbuf(mut s: Session) {
+    if s.inbuf.len() > 0 {
+        s.pending.push_bytes(s.inbuf.view_of())
+        s.inbuf.clear()
+    }
+}
+
+/// Drop the buffers only the handshake and sniff phases use. Called once the
+/// session relays, so an idle long-lived connection stops paying for them.
+priv fn release_handshake(mut s: Session) {
+    s.inbuf = std.bytes.Bytes.new()
+    s.hs_in = std.bytes.Bytes.new()
+    s.pending = std.bytes.Bytes.new()
+    s.head_out = std.bytes.Bytes.new()
+}
+
+/// Close the upstream and prepare a short client error response.
+pub fn fail_session(mut poll: std.sys.Poller, mut s: Session, code: u16) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if s.upstream >= 0 {
+        if s.upstream_reg { unwatch(mut poll, s.upstream) }
+        close_raw(s.upstream)
+        s.upstream = -1
+        s.upstream_reg = false
+    }
+    if !s.established {
+        queue_client_error(mut s, code, 4)
+    }
+    s.close_after_flush = true
+    s.phase = .Closing
+    s.to_client.len() > 0
+}
+
+pub fn fail_upstream(mut poll: std.sys.Poller, mut s: Session, _status: u16) -> bool needs { std.sys.Poll, std.sys.Net } {
+    fail_session(mut poll, mut s, 502)
+}
+
+pub fn reject_session(mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if s.upstream >= 0 {
+        if s.upstream_reg { unwatch(mut poll, s.upstream) }
+        close_raw(s.upstream)
+        s.upstream = -1
+        s.upstream_reg = false
+    }
+    if s.in_kind is .Http {
+        s.to_client.push_bytes(error_response(403, "Forbidden"))
+    } else if s.in_kind is .Socks5 {
+        s.to_client.push_bytes(reply(2))
+    }
+    s.close_after_flush = true
+    s.phase = .Closing
+    s.to_client.len() > 0
+}
+
+/// Connect to the selected dial address, then enter the upstream handshake.
+pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, addr: std.sys.SocketAddr) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    let started = try { std.sys.Net.connect_start(addr)? } catch { err => {
+        log_line("connect", "$err")
+        return fail_session(mut poll, mut s, 502)
+    } }
+    match started {
+        .Connected(fd) => {
+            let raw = std.os.into_raw(move fd)
+            if !set_nonblocking_raw(raw) {
+                close_raw(raw)
+                return fail_session(mut poll, mut s, 502)
+            }
+            s.upstream = raw
+            s.upstream_reg = false
+            s.connect_deadline = now_ms() + srv.cfg.timeouts.connect_ms
+            upstream_connected(mut srv, mut poll, mut s)
+        },
+        .InProgress(fd) => {
+            let raw = std.os.into_raw(move fd)
+            if !set_nonblocking_raw(raw) {
+                close_raw(raw)
+                return fail_session(mut poll, mut s, 502)
+            }
+            s.upstream = raw
+            s.upstream_reg = false
+            s.phase = .Connecting
+            s.connect_deadline = now_ms() + srv.cfg.timeouts.connect_ms
+            true
+        },
+    }
+}
+
+/// The TCP connection is established; start the proxy handshake or relay.
+pub fn upstream_connected(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let .Some(out) = s.out else { return fail_session(mut poll, mut s, 502) }
+    match out.kind {
+        .Direct => finish_success(mut s, mut srv.stats),
+        .Socks5 => {
+            s.phase = .UpSocksHello
+            s.to_up.clear()
+            s.to_up.push_bytes(client_greeting(out.user.len() > 0))
+            let _ = flush_up(mut s, mut srv.stats)
+            true
+        },
+        .Http => {
+            s.phase = .UpHttp
+            s.to_up.clear()
+            s.to_up.push_bytes(upstream_connect(s.dest.host.clone(), s.dest.port, out.user.clone(), out.pass.clone()))
+            let _ = flush_up(mut s, mut srv.stats)
+            true
+        },
+        .Reject => fail_session(mut poll, mut s, 403),
+    }
+}
+
+/// Hand staged bytes to the relay, answer the client, and drop the buffers that
+/// only the handshake and sniff phases used.
+priv fn enter_relay(mut s: Session) {
+    if s.is_forward {
+        s.to_up.clear()
+        s.to_up.push_bytes(s.head_out.view_of())
+        s.to_up.push_bytes(s.pending.view_of())
+    } else {
+        s.to_up.push_bytes(s.pending.view_of())
+        if s.in_kind is .Http {
+            s.to_client.push_bytes(connect_response(true))
+        } else if s.in_kind is .Socks5 {
+            s.to_client.push_bytes(reply(0))
+        }
+    }
+    s.pending.clear()
+    s.head_out.clear()
+    release_handshake(mut s)
+    s.phase = .Relay
+    s.established = true
+}
+
+/// Send the client its success response and flush buffered application bytes.
+pub fn finish_success(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net } {
+    enter_relay(mut s)
+    let _ = flush_up(mut s, mut stats)
+    true
+}
+
+test "relay replays staged bytes and releases handshake buffers" {
+    let s = Session.new(1, -1, .Socks5, "".clone(), "".clone())
+    s.inbuf.push_bytes([7, 8, 9])
+    stage_inbuf(mut s)
+    assert s.inbuf.len() == 0
+    assert s.pending.len() == 3
+    enter_relay(mut s)
+    assert s.phase is .Relay
+    assert s.to_up.len() == 3
+    assert s.to_up.byte(0) == 7
+    assert s.to_up.byte(2) == 9
+    assert s.to_client.len() == 10
+    assert s.pending.len() == 0
+    assert s.inbuf.cap() == 0
+    assert s.hs_in.cap() == 0
+    assert s.pending.cap() == 0
+    assert s.head_out.cap() == 0
+}
+
+/// Route a parsed destination and begin dialing.
+pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    let dec = decide(srv.rules, s.dest.host, s.dest.ip, s.src_ip, s.dest.port)
+    s.matched = dec.matched.clone()
+    let out = find_outbound(srv.outbounds, dec.outbound) ?? Outbound { name: "direct".clone(), kind: .Direct, server: "".clone(), port: 0, user: "".clone(), pass: "".clone() }
+    s.out = .Some(out.clone())
+    let used = srv.stats.by_out.get_cloned(out.name) ?? 0
+    srv.stats.by_out.insert(out.name.clone(), used + 1)
+    if out.kind is .Reject {
+        srv.stats.rejected += 1
+        return reject_session(mut poll, mut s)
+    }
+    let direct = out.kind is .Direct
+    let dial_host = if direct { s.dest.host.clone() } else { out.server.clone() }
+    let dial_port = if direct { s.dest.port } else { out.port }
+    let .Some(addr) = resolve_addr(dial_host, dial_port, mut srv.resolve_cache) else {
+        log_line("dial", "cannot resolve ${s.dest.host}")
+        srv.stats.failed += 1
+        return fail_session(mut poll, mut s, 502)
+    }
+    start_connect(mut srv, mut poll, mut s, addr)
+}
+
+/// Parse as much of the inbound handshake as the buffer allows.
+pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    loop {
+        match s.phase {
+            .Greeting => {
+                if s.inbuf.len() == 0 { return true }
+                if s.in_kind is .Mixed {
+                    if s.inbuf.byte(0) == 5 {
+                        s.in_kind = .Socks5
+                    } else {
+                        s.in_kind = .Http
+                        s.phase = .HttpRequest
+                        continue
+                    }
+                }
+                if s.in_kind is .Socks5 {
+                    let parsed = parse_greeting(s.inbuf.view_of())
+                    match parsed {
+                        .NeedMore => return s.inbuf.len() < HANDSHAKE_MAX,
+                        .Bad => return false,
+                        .Ok(g) => {
+                            s.inbuf.consume(g.end)
+                            let need = s.auth_user.len() > 0
+                            if need && !g.user_pass {
+                                s.to_client.push_bytes([5, 0xff])
+                                s.close_after_flush = true
+                                s.phase = .Closing
+                                return true
+                            }
+                            s.to_client.push_bytes(greeting_reply(need))
+                            s.phase = if need { .SocksAuth } else { .SocksRequest }
+                            continue
+                        },
+                    }
+                } else {
+                    s.phase = .HttpRequest
+                    continue
+                }
+            },
+            .SocksAuth => {
+                let parsed = parse_userpass(s.inbuf.view_of())
+                match parsed {
+                    .NeedMore => return s.inbuf.len() < HANDSHAKE_MAX,
+                    .Bad => return false,
+                    .Ok(up) => {
+                        s.inbuf.consume(up.consumed)
+                        let good = up.user == s.auth_user && up.pass == s.auth_pass
+                        s.to_client.push_bytes(userpass_reply(good))
+                        if !good {
+                            s.close_after_flush = true
+                            s.phase = .Closing
+                            return true
+                        }
+                        s.phase = .SocksRequest
+                        continue
+                    },
+                }
+            },
+            .SocksRequest => {
+                let parsed = parse_request(s.inbuf.view_of())
+                match parsed {
+                    .NeedMore => return s.inbuf.len() < HANDSHAKE_MAX,
+                    .Bad => {
+                        s.to_client.push_bytes(reply(7))
+                        s.close_after_flush = true
+                        s.phase = .Closing
+                        return true
+                    },
+                    .Ok(req) => {
+                        s.inbuf.consume(req.consumed)
+                        if req.cmd != 1 {
+                            s.to_client.push_bytes(reply(7))
+                            s.close_after_flush = true
+                            s.phase = .Closing
+                            return true
+                        }
+                        s.dest = dest_for_socks(req.host.clone(), req.port, req.ip.clone())
+                        stage_inbuf(mut s)
+                        return route_and_connect(mut srv, mut poll, mut s)
+                    },
+                }
+            },
+            .HttpRequest => {
+                let parsed = parse_http_request(s.inbuf.view_of())
+                match parsed {
+                    .NeedMore => return s.inbuf.len() < HANDSHAKE_MAX,
+                    .Bad => {
+                        s.to_client.push_bytes(error_response(400, "Bad Request"))
+                        s.close_after_flush = true
+                        s.phase = .Closing
+                        return true
+                    },
+                    .Ok(req) => {
+                        let need = s.auth_user.len() > 0
+                        if need {
+                            let want = "Basic ${basic_auth(s.auth_user, s.auth_pass)}"
+                            let got = proxy_authorization(s.inbuf.view_of())
+                            let ok = if got is .Some(v) { eq_ignore_ascii(v, want) } else { false }
+                            if !ok {
+                                s.to_client.push_bytes(auth_required())
+                                s.close_after_flush = true
+                                s.phase = .Closing
+                                return true
+                            }
+                        }
+                        let host = req.host.clone()
+                        let port = req.port
+                        let forward = req.kind is .Forward
+                        s.inbuf.consume(req.head_len)
+                        stage_inbuf(mut s)
+                        if forward {
+                            s.head_out.clear()
+                            s.head_out.push_bytes(req.rewritten.view_of())
+                        }
+                        s.is_forward = forward
+                        s.dest = Dest.from_host(host, port)
+                        return route_and_connect(mut srv, mut poll, mut s)
+                    },
+                }
+            },
+            .TproxySniff => {
+                if s.inbuf.len() == 0 { return true }
+                let name = tls_server_name(s.inbuf.view_of())
+                if name is .Some(host) {
+                    s.dest.host = host
+                    s.dest.literal = false
+                    stage_inbuf(mut s)
+                    return route_and_connect(mut srv, mut poll, mut s)
+                }
+                let hname = http_host(s.inbuf.view_of())
+                if hname is .Some(host) {
+                    s.dest.host = host
+                    s.dest.literal = false
+                    stage_inbuf(mut s)
+                    return route_and_connect(mut srv, mut poll, mut s)
+                }
+                if s.inbuf.len() >= 1500 {
+                    stage_inbuf(mut s)
+                    return route_and_connect(mut srv, mut poll, mut s)
+                }
+                true
+            },
+            _ => return true,
+        }
+    }
+}
+
+/// Advance the SOCKS5/HTTP upstream handshake after a readable event.
+pub fn drive_upstream_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        match s.phase {
+            .UpSocksHello => {
+                if s.hs_in.len() < 2 { return true }
+                let method = parse_method(s.hs_in.view_of())
+                let .Some(m) = method else { return fail_upstream(mut poll, mut s, 502) }
+                s.hs_in.consume(2)
+                if m == 0 {
+                    s.to_up.push_bytes(client_request(s.dest.host.clone(), s.dest.port))
+                    s.phase = .UpSocksRequest
+                } else if m == 2 {
+                    let user = if s.out is .Some(o) { o.user.clone() } else { "".clone() }
+                    let pass = if s.out is .Some(o) { o.pass.clone() } else { "".clone() }
+                    s.to_up.push_bytes(client_auth(user, pass))
+                    s.phase = .UpSocksAuth
+                } else {
+                    return fail_upstream(mut poll, mut s, 502)
+                }
+                if !flush_up(mut s, mut srv.stats) { return fail_upstream(mut poll, mut s, 502) }
+                continue
+            },
+            .UpSocksAuth => {
+                if s.hs_in.len() < 2 { return true }
+                let ok = s.hs_in.byte(1) == 0
+                s.hs_in.consume(2)
+                if !ok { return fail_upstream(mut poll, mut s, 502) }
+                s.to_up.push_bytes(client_request(s.dest.host.clone(), s.dest.port))
+                s.phase = .UpSocksRequest
+                if !flush_up(mut s, mut srv.stats) { return fail_upstream(mut poll, mut s, 502) }
+                continue
+            },
+            .UpSocksRequest => {
+                let parsed = parse_connect_reply(s.hs_in.view_of())
+                match parsed {
+                    .NeedMore => return true,
+                    .Bad => return fail_upstream(mut poll, mut s, 502),
+                    .Ok(rep) => {
+                        s.hs_in.consume(rep.consumed)
+                        if rep.code != 0 { return fail_upstream(mut poll, mut s, 502) }
+                        if s.hs_in.len() > 0 {
+                            s.to_client.push_bytes(s.hs_in.view_of())
+                            s.hs_in.clear()
+                        }
+                        return finish_success(mut s, mut srv.stats)
+                    },
+                }
+            },
+            .UpHttp => {
+                let parsed = parse_http_response(s.hs_in.view_of())
+                match parsed {
+                    .NeedMore => return true,
+                    .Bad => return fail_upstream(mut poll, mut s, 502),
+                    .Ok(rep) => {
+                        s.hs_in.consume(rep.consumed)
+                        if rep.status < 200 || rep.status >= 300 {
+                            return fail_upstream(mut poll, mut s, 502)
+                        }
+                        if s.hs_in.len() > 0 {
+                            s.to_client.push_bytes(s.hs_in.view_of())
+                            s.hs_in.clear()
+                        }
+                        return finish_success(mut s, mut srv.stats)
+                    },
+                }
+            },
+            _ => return true,
+        }
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19091",
+  "inbounds": [
+    {
+      "name": "up",
+      "kind": "socks5",
+      "listen": "127.0.0.1",
+      "port": 17891
+    }
+  ],
+  "outbounds": [],
+  "rules": [
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

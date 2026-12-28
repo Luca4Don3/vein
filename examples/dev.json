@@ -1,0 +1,18 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19090",
+  "inbounds": [
+    { "name": "mixed", "kind": "mixed", "listen": "127.0.0.1", "port": 17890 }
+  ],
+  "outbounds": [],
+  "rules": [
+    { "kind": "match", "value": "", "outbound": "direct" }
+  ],
+  "dns": {
+    "listen": "127.0.0.1",
+    "port": 15353,
+    "servers": ["223.5.5.5:53"],
+    "hosts": { "example.com": "93.184.216.34" }
+  },
+  "timeouts": { "connect_ms": 5000, "idle_ms": 60000, "buffer_kib": 32 }
+}

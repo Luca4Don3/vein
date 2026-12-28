@@ -1,0 +1,39 @@
+{
+  "log_level": "debug",
+  "api": "127.0.0.1:19097",
+  "inbounds": [
+    {
+      "name": "http",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 17897
+    }
+  ],
+  "outbounds": [
+    {
+      "name": "authup",
+      "kind": "http",
+      "server": "127.0.0.1",
+      "port": 17893,
+      "username": "alice",
+      "pass": "change-me"
+    }
+  ],
+  "rules": [
+    {
+      "kind": "ip_cidr",
+      "value": "127.0.0.1/32",
+      "outbound": "authup"
+    },
+    {
+      "kind": "match",
+      "value": "",
+      "outbound": "direct"
+    }
+  ],
+  "timeouts": {
+    "connect_ms": 5000,
+    "idle_ms": 60000,
+    "buffer_kib": 32
+  }
+}

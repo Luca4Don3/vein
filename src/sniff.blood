@@ -1,0 +1,186 @@
+namespace vein
+
+/// Extract the SNI host name from a TLS ClientHello record.
+pub fn tls_server_name(buf: [u8]) -> Option<str> {
+    if buf.len() < 5 || buf[0] != 22 {
+        return .None
+    }
+    let rec_len = std.bytes.load_u16_be(buf, 3).to_u64()
+    if buf.len() < 5 + rec_len {
+        return .None
+    }
+    let p = 5
+    if buf[p] != 1 || buf.len() < p + 4 {
+        return .None
+    }
+    let hs_len = std.bytes.load_u24_be(buf, p + 1).to_u64()
+    if buf.len() < p + 4 + hs_len {
+        return .None
+    }
+    let q = p + 4 + 2 + 32
+    if q >= buf.len() {
+        return .None
+    }
+    let sid_len = buf[q].to_u64()
+    let q2 = q + 1 + sid_len
+    if q2 + 2 > buf.len() {
+        return .None
+    }
+    let cs_len = std.bytes.load_u16_be(buf, q2).to_u64()
+    let q3 = q2 + 2 + cs_len
+    if q3 + 1 > buf.len() {
+        return .None
+    }
+    let comp_len = buf[q3].to_u64()
+    let q4 = q3 + 1 + comp_len
+    if q4 + 2 > buf.len() {
+        return .None
+    }
+    let ext_len = std.bytes.load_u16_be(buf, q4).to_u64()
+    let ext_start = q4 + 2
+    let ext_end = ext_start + ext_len
+    if ext_end > buf.len() {
+        return .None
+    }
+    let pos = ext_start
+    while pos + 4 <= ext_end {
+        let kind = std.bytes.load_u16_be(buf, pos)
+        let len = std.bytes.load_u16_be(buf, pos + 2).to_u64()
+        let data = pos + 4
+        if data + len > ext_end {
+            return .None
+        }
+        if kind == 0 {
+            if len < 2 {
+                return .None
+            }
+            let list_len = std.bytes.load_u16_be(buf, data).to_u64()
+            let list_end = data + 2 + list_len
+            if list_end > data + len {
+                return .None
+            }
+            let x = data + 2
+            while x + 3 <= list_end {
+                let name_type = buf[x]
+                let nlen = std.bytes.load_u16_be(buf, x + 1).to_u64()
+                let nstart = x + 3
+                if nstart + nlen > list_end {
+                    return .None
+                }
+                if name_type == 0 {
+                    return .Some(ascii_lower(bytes_text(buf[nstart..(nstart + nlen)])))
+                }
+                x = nstart + nlen
+            }
+        }
+        pos = data + len
+    }
+    .None
+}
+
+/// Extract `Host:` from a plain HTTP/1.x request head.
+pub fn http_host(buf: [u8]) -> Option<str> {
+    let text = bytes_text(buf)
+    for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "host:") {
+            let value = t[5..].trim()
+            if value.len() == 0 {
+                return .None
+            }
+            let host = if value.byte(0) == '[' {
+                let close = try { value.find("]")? } catch { std.NotFound { .. } => return .None }
+                value[1..close].clone()
+            } else if value.contains(":") {
+                let colon = try { value.find(":")? } catch { std.NotFound { .. } => return .None }
+                value[0..colon].clone()
+            } else {
+                value.clone()
+            }
+            return .Some(ascii_lower(host))
+        }
+    }
+    .None
+}
+
+/// Extract the first question name from a DNS message.
+pub fn dns_qname(buf: [u8]) -> Option<str> {
+    if buf.len() < 13 {
+        return .None
+    }
+    let qd = std.bytes.load_u16_be(buf, 4)
+    if qd == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let p = 12
+    let at = p
+    let guard: u64 = 0
+    while at < buf.len() && guard < 128 {
+        let n = buf[at].to_u64()
+        if n == 0 {
+            break
+        }
+        if n > 63 || at + 1 + n > buf.len() {
+            return .None
+        }
+        if out.len() > 0 {
+            out.push_byte('.')
+        }
+        out.push_bytes(buf[(at + 1)..(at + 1 + n)])
+        at = at + 1 + n
+        guard += 1
+    }
+    if out.len() == 0 {
+        .None
+    } else {
+        .Some(ascii_lower(out.into_str_lossy()))
+    }
+}
+
+test "TLS ClientHello SNI" {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_bytes([22, 3, 1, 0, 0])
+    let hs_start = b.len()
+    b.push_bytes([1, 0, 0, 0])
+    b.push_bytes([3, 3])
+    for i in 0..32 { b.push_byte(65) }
+    b.push_byte(0)
+    b.push_bytes([0, 2, 19, 1])
+    b.push_bytes([1, 0])
+    let ext_at = b.len()
+    b.push_bytes([0, 0])
+    b.push_bytes([0, 0, 0, 16, 0, 14, 0, 0, 11])
+    b.push_str("example.com")
+    b.put_u16_be(ext_at, (b.len() - ext_at - 2).to_u16())
+    b.put_u24_be(hs_start + 1, (b.len() - hs_start - 4).to_u32())
+    b.put_u16_be(3, (b.len() - 5).to_u16())
+    let raw = b.into_vec()
+    assert tls_server_name(raw) is .Some("example.com")
+    let short = raw[0..20]
+    assert tls_server_name(short) is .None
+    assert tls_server_name([1, 2, 3]) is .None
+}
+
+test "HTTP Host sniffing strips the port" {
+    let raw = std.bytes.of_str("GET / HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: x\r\n\r\n")
+    assert http_host(raw) is .Some("example.com")
+    let raw6 = std.bytes.of_str("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+    assert http_host(raw6) is .Some("::1")
+    assert http_host(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")) is .None
+}
+
+test "DNS question name" {
+    let raw: Vec<u8> = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in "example.com".split(".") {
+        raw.push(label.len().to_u8())
+        for i in 0..label.len() { raw.push(label.byte(i)) }
+    }
+    raw.push(0)
+    raw.push(0)
+    raw.push(1)
+    raw.push(0)
+    raw.push(1)
+    assert dns_qname(raw) is .Some("example.com")
+    assert dns_qname([0, 0, 0]) is .None
+}

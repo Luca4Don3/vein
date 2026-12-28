@@ -1,0 +1,86 @@
+namespace vein
+
+/// Lowercase ASCII letters; non-ASCII bytes pass through unchanged.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// ASCII case-insensitive equality.
+pub fn eq_ignore_ascii(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII case-insensitive prefix test.
+pub fn starts_with_ignore_ascii(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let x = s.byte(i)
+        let y = prefix.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+/// Monotonic milliseconds, for timeouts and statistics.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+/// One diagnostic line on stderr.
+pub fn log_line(tag: str, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[$tag] $msg")
+}
+
+/// Parse a decimal TCP/UDP port.
+pub fn parse_port(s: str) -> Option<u16> {
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65535 {
+        .None
+    } else {
+        .Some(n.to_u16())
+    }
+}
+
+/// Copy a byte string into a fresh `str`, invalid UTF-8 repaired lossily.
+pub fn bytes_text(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    out.into_str_lossy()
+}
+
+test "ascii helpers fold case" {
+    assert ascii_lower("ExAmPle.CN") == "example.cn"
+    assert eq_ignore_ascii("Host", "hOST")
+    assert !eq_ignore_ascii("host", "hosts")
+    assert starts_with_ignore_ascii("CONNECT example.com", "connect ")
+    assert parse_port("443") is .Some(443)
+    assert parse_port("0") is .None
+    assert parse_port("70000") is .None
+}

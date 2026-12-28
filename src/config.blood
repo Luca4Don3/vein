@@ -1,0 +1,215 @@
+namespace vein
+
+/// One inbound listener.
+@derive(std.Json)
+pub struct InboundCfg {
+    pub name: str = "in"
+    pub kind: str = "mixed"
+    pub listen: str = "127.0.0.1"
+    pub port: u16 = 0
+    pub username: str = ""
+    pub pass: str = ""
+}
+
+/// One upstream proxy or direct/reject action.
+@derive(std.Json)
+pub struct OutboundCfg {
+    pub name: str = ""
+    pub kind: str = "direct"
+    pub server: str = ""
+    pub port: u16 = 0
+    pub username: str = ""
+    pub pass: str = ""
+}
+
+/// One DNS split rule.
+@derive(std.Json)
+pub struct DnsRuleCfg {
+    pub kind: str = "domain_suffix"
+    pub value: str = ""
+    pub server: str = ""
+}
+
+/// The built-in DNS forwarder and split resolver.
+@derive(std.Json)
+pub struct DnsCfg {
+    pub listen: str = "127.0.0.1"
+    pub port: u16 = 0
+    pub servers: Vec<str> = []
+    pub rules: Vec<DnsRuleCfg> = []
+    pub hosts: Map<str, str> = Map.new()
+    pub cache: bool = true
+}
+
+/// Connection and buffer limits.
+@derive(std.Json)
+pub struct TimeoutCfg {
+    pub connect_ms: u64 = 8000
+    pub idle_ms: u64 = 300000
+    pub dns_ms: u64 = 3000
+    pub buffer_kib: u64 = 64
+}
+
+/// The whole engine configuration.
+@derive(std.Json)
+pub struct Config {
+    pub log_level: str = "info"
+    pub api: str = ""
+    pub inbounds: Vec<InboundCfg> = []
+    pub outbounds: Vec<OutboundCfg> = []
+    pub rules: Vec<RuleSource> = []
+    pub geoip: Map<str, str> = Map.new()
+    pub dns: DnsCfg = DnsCfg {}
+    pub timeouts: TimeoutCfg = TimeoutCfg {}
+}
+
+/// Parse `host:port` (IPv4, bracketed IPv6, or a bare IP).
+pub fn parse_hostport(text: str) -> Option<std.sys.SocketAddr> {
+    let s = text.trim()
+    let v4: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
+    if v4 is .Some(addr) {
+        return .Some(addr)
+    }
+    let bare: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(s)?) } catch { std.Malformed { .. } => .None }
+    if bare is .Some(ip) {
+        return .Some(std.sys.SocketAddr.v4(ip, 0))
+    }
+    let bare6: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(s)?) } catch { std.Malformed { .. } => .None }
+    if bare6 is .Some(ip) {
+        return .Some(std.sys.SocketAddr.v6(ip, 0))
+    }
+    .None
+}
+
+/// The socket address an inbound binds.
+pub fn inbound_addr(cfg: InboundCfg) -> std.sys.SocketAddr fails { ConfigError } {
+    let host = cfg.listen.trim()
+    let .Some(ip) = parse_ip(host) else { fail ConfigError { msg: "inbound ${cfg.name}: bad listen address $host" } }
+    match ip {
+        .V4(v) => std.sys.SocketAddr.v4(v, cfg.port),
+        .V6(v) => std.sys.SocketAddr.v6(v, cfg.port),
+    }
+}
+
+pub fn Config.inbound_named(cfg: Config, name: str) -> Option<InboundCfg> {
+    for i in cfg.inbounds {
+        if i.name == name {
+            return .Some(i.clone())
+        }
+    }
+    .None
+}
+
+/// Check the cross-references the JSON types cannot express.
+pub fn validate(cfg: Config) -> () fails { ConfigError } {
+    if cfg.inbounds.len() == 0 {
+        fail ConfigError { msg: "config has no inbounds" }
+    }
+    let names = Set.new()
+    for ob in cfg.outbounds {
+        if ob.name.len() == 0 {
+            fail ConfigError { msg: "outbound with empty name" }
+        }
+        if names.contains(ob.name) {
+            fail ConfigError { msg: "duplicate outbound name: ${ob.name}" }
+        }
+        names.insert(ob.name.clone())
+        let kind = ascii_lower(ob.kind.trim())
+        if kind == "socks5" || kind == "http" {
+            if ob.server.len() == 0 || ob.port == 0 {
+                fail ConfigError { msg: "outbound ${ob.name} needs server and port" }
+            }
+        } else if kind != "direct" && kind != "reject" {
+            fail ConfigError { msg: "outbound ${ob.name}: unsupported kind ${ob.kind}" }
+        }
+    }
+    if !names.contains("direct") { names.insert("direct".clone()) }
+    if !names.contains("reject") { names.insert("reject".clone()) }
+    for ib in cfg.inbounds {
+        let kind = ascii_lower(ib.kind.trim())
+        if kind != "socks5" && kind != "http" && kind != "mixed" && kind != "tproxy" && kind != "redirect" {
+            fail ConfigError { msg: "inbound ${ib.name}: unsupported kind ${ib.kind}" }
+        }
+        if ib.port == 0 {
+            fail ConfigError { msg: "inbound ${ib.name}: port must be 1..65535" }
+        }
+        let _ = inbound_addr(ib)?
+    }
+    for r in cfg.rules {
+        if !names.contains(r.outbound) {
+            fail ConfigError { msg: "rule points at unknown outbound: ${r.outbound}" }
+        }
+    }
+    if cfg.api.len() > 0 {
+        match parse_hostport(cfg.api) {
+            .Some(_) => (),
+            .None => fail ConfigError { msg: "bad api address: ${cfg.api}" },
+        }
+    }
+    if cfg.dns.port > 0 {
+        if parse_ip(cfg.dns.listen.trim()) is .None {
+            fail ConfigError { msg: "bad dns.listen: ${cfg.dns.listen}" }
+        }
+        if cfg.dns.servers.len() == 0 && cfg.dns.rules.len() == 0 && cfg.dns.hosts.len() == 0 {
+            fail ConfigError { msg: "dns is enabled but has no servers" }
+        }
+    }
+    if cfg.timeouts.connect_ms == 0 || cfg.timeouts.idle_ms == 0 {
+        fail ConfigError { msg: "timeouts must be positive" }
+    }
+}
+
+/// Read, decode and validate a JSON config file.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ConfigError } {
+    let text = std.sys.Fs.read_text(path)?
+    let cfg = try { std.json.decode<Config>(text)? } catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid JSON in $path" } }
+    validate(cfg)?
+    cfg
+}
+
+test "minimal config defaults" {
+    let cfg = std.json.decode<Config>("{}") ?? Config {}
+    assert cfg.inbounds.len() == 0
+    assert cfg.log_level == "info"
+    assert cfg.timeouts.connect_ms == 8000
+    assert cfg.dns.cache == true
+}
+
+test "full config decodes and validates" {
+    let text = r#"{
+      "log_level": "debug",
+      "api": "127.0.0.1:9090",
+      "inbounds": [
+        { "name": "mixed", "kind": "mixed", "listen": "127.0.0.1", "port": 7890 },
+        { "name": "tproxy", "kind": "tproxy", "listen": "0.0.0.0", "port": 7891 }
+      ],
+      "outbounds": [
+        { "name": "proxy", "kind": "socks5", "server": "127.0.0.1", "port": 1080 }
+      ],
+      "rules": [
+        { "kind": "domain_suffix", "value": "example.com", "outbound": "proxy" },
+        { "kind": "match", "value": "", "outbound": "direct" }
+      ],
+      "dns": { "listen": "127.0.0.1", "port": 5353, "servers": ["223.5.5.5:53"] },
+      "timeouts": { "connect_ms": 5000, "buffer_kib": 32 }
+    }"#
+    let cfg = std.json.decode<Config>(text) ?? Config {}
+    assert cfg.inbounds.len() == 2
+    assert cfg.inbounds[1].kind == "tproxy"
+    assert cfg.outbounds[0].port == 1080
+    assert cfg.timeouts.connect_ms == 5000
+    assert cfg.timeouts.idle_ms == 300000
+    validate(cfg)?
+    let addr = inbound_addr(cfg.inbounds[0])?
+    assert addr.port() == 7890
+    assert addr.is_v4()
+}
+
+test "host:port parsing" {
+    let a = parse_hostport("127.0.0.1:1080") ?? std.sys.SocketAddr.localhost(0)
+    assert a.port() == 1080
+    let b = parse_hostport("[::1]:8080") ?? std.sys.SocketAddr.localhost(0)
+    assert b.port() == 8080
+    assert b.is_v6()
+    assert parse_hostport("nonsense") is .None
+}

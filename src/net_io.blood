@@ -1,0 +1,92 @@
+namespace vein
+
+pub enum IoStep { Moved(u64), Blocked, Ended, Failed }
+
+pub fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// One non-blocking read appended to `buf`.
+pub fn recv_into(fd: i32, mut buf: std.bytes.Bytes, max: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut buf, max)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// One non-blocking write of `buf` from offset zero.
+pub fn send_from(fd: i32, buf: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved(std.sys.Net.send_from(f, buf, 0)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Send until the socket blocks or `buf` empties, consuming what was written.
+pub fn flush(mut buf: std.bytes.Bytes, fd: i32) -> IoStep needs { std.sys.Net } {
+    loop (total: u64 = 0) {
+        if buf.len() == 0 {
+            break .Moved(total)
+        }
+        match send_from(fd, buf) {
+            .Moved(n) => {
+                buf.consume(n)
+                continue(total + n)
+            },
+            .Blocked => break .Moved(total),
+            other => break other,
+        }
+    }
+}
+
+pub fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+pub fn set_nonblocking_raw(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+pub fn rewatch(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+pub fn unwatch(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+}
+
+pub fn shutdown_write_raw(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let _ = try { std.sys.Net.shutdown_write(f)? } catch { std.sys.IoError { kind: _, path: _ } => () }
+    let _ = std.os.into_raw(move f)
+}
