@@ -3,7 +3,7 @@
 > **Test Project Notice:** This is a **test project** built to evaluate and experiment with the [Blood programming language](https://github.com/anomalyco/blood) (a Blood-language testbed, not a production-ready proxy).
 > 本项目是一个用于测试和验证 [Blood 编程语言](https://github.com/anomalyco/blood) 的实验性测试项目。
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
 
 Vein is a traffic splitting engine written in [Blood](https://github.com/anomalyco/blood).
 It runs one non-blocking event loop, accepts HTTP/SOCKS5/transparent connections,
