@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
 pub fn flush_up(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net } {

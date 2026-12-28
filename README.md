@@ -3,7 +3,7 @@
 > **Test Project Notice:** This is a **test project** built to evaluate and experiment with the [Blood programming language](https://github.com/anomalyco/blood) (a Blood-language testbed, not a production-ready proxy).
 > 本项目是一个用于测试和验证 [Blood 编程语言](https://github.com/anomalyco/blood) 的实验性测试项目。
 
-Licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later).
 
 Vein is a traffic splitting engine written in [Blood](https://github.com/anomalyco/blood).
 It runs one non-blocking event loop, accepts HTTP/SOCKS5/transparent connections,
@@ -297,3 +297,24 @@ directory, then checks HTTP, CONNECT, SOCKS5, DNS and stats. It needs `curl`,
   it holds real secrets. `config.example.json` contains placeholders only.
 - Transparent mode requires root/CAP_NET_ADMIN. Test the rules on a disposable
   VM; a wrong `nft` rule can blackhole traffic or bypass the proxy.
+
+## License
+
+Vein is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+Vein is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for
+more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with Vein. If not, see <https://www.gnu.org/licenses/>.
+
+Because Vein is a network service, Section 13 of the AGPL applies: if you
+run a modified Vein and let users interact with it over a network, you must
+offer those users the Corresponding Source of your version.
+
+Source files carry `SPDX-License-Identifier: AGPL-3.0-or-later` headers.

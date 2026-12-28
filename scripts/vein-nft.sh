@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Put only the split CIDRs behind Vein's redirect listener on a Linux gateway.
 # Review every rule before running this on a host you care about.
 set -eu

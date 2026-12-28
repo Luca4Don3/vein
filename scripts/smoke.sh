@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Loopback end-to-end smoke test for Vein. Requires curl and python3.
 set -euo pipefail
 

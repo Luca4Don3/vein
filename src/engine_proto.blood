@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
 pub fn resolve_addr(host: str, port: u16, mut cache: Map<str, str>) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
