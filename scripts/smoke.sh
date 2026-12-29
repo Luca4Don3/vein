@@ -243,6 +243,49 @@ tcp.close()
 echo_sock.close()
 PY
 
+echo "smoke: UDP to an outbound without UDP support is dropped"
+curl -fsS --max-time 5 -X PUT -H "Authorization: Bearer $API_SECRET" \
+    -H "Content-Type: application/json" -d '{"name":"local-http"}' \
+    "http://127.0.0.1:$API_PORT/proxies/Select" >/dev/null
+python3 - "$PROXY_PORT" <<'PY'
+import socket, struct, sys, threading
+
+proxy_port = int(sys.argv[1])
+echo_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+echo_sock.bind(('127.0.0.1', 0))
+echo_port = echo_sock.getsockname()[1]
+echo_sock.settimeout(2)
+
+def echo_once():
+    data, addr = echo_sock.recvfrom(2048)
+    echo_sock.sendto(b'echo:' + data, addr)
+
+threading.Thread(target=echo_once, daemon=True).start()
+
+tcp = socket.create_connection(('127.0.0.1', proxy_port), timeout=3)
+tcp.sendall(b'\x05\x01\x00')
+assert tcp.recv(2) == b'\x05\x00'
+tcp.sendall(b'\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00')
+rep = tcp.recv(10)
+udp_host = socket.inet_ntoa(rep[4:8])
+udp_port = struct.unpack('>H', rep[8:10])[0]
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.settimeout(0.5)
+hdr = b'\x00\x00\x00\x01' + socket.inet_aton('127.0.0.1') + struct.pack('>H', echo_port)
+udp.sendto(hdr + b'must-not-leak', (udp_host, udp_port))
+try:
+    udp.recvfrom(2048)
+    raise SystemExit('UDP was forwarded despite an unsupported outbound')
+except socket.timeout:
+    pass
+udp.close()
+tcp.close()
+echo_sock.close()
+PY
+curl -fsS --max-time 5 -X PUT -H "Authorization: Bearer $API_SECRET" \
+    -H "Content-Type: application/json" -d '{"name":"direct"}' \
+    "http://127.0.0.1:$API_PORT/proxies/Select" >/dev/null
+
 echo "smoke: dashboard endpoints (/group, /providers/rules, /traffic, /memory)"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/group" | grep -q '"Select"' || fail "/group failed"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/providers/rules" | grep -q '"blocked"' || fail "/providers/rules failed"

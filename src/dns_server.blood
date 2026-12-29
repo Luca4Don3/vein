@@ -406,9 +406,11 @@ pub fn on_upstream_reply(mut d: DnsService, mut poll: std.sys.Poller, id: u64) -
     } else {
         let r = buf.into_vec()
         if d.cache_enabled {
-            if d.cache.len() > 4096 { d.cache.clear() }
             let ttl_ms = response_min_ttl_ms(r)
-            d.cache.insert(p.key.clone(), CachedDns { response: r.clone(), expires_ms: now_ms() + ttl_ms })
+            if ttl_ms > 0 {
+                if d.cache.len() > 4096 { d.cache.clear() }
+                d.cache.insert(p.key.clone(), CachedDns { response: r.clone(), expires_ms: now_ms() + ttl_ms })
+            }
         }
         set_id(mut r, p.client_id)
         r

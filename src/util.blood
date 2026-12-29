@@ -15,6 +15,18 @@ pub fn ascii_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
+/// Constant-time byte equality for credentials and bearer tokens.
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
 /// ASCII case-insensitive equality.
 pub fn eq_ignore_ascii(a: str, b: str) -> bool {
     if a.len() != b.len() {
@@ -80,6 +92,13 @@ pub fn bytes_text(b: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(b.len())
     out.push_bytes(b)
     out.into_str_lossy()
+}
+
+test "ct_eq accepts only identical bytes" {
+    assert ct_eq("s3cret", "s3cret")
+    assert !ct_eq("s3cret", "S3cret")
+    assert !ct_eq("s3cret", "s3cre")
+    assert !ct_eq("", "x")
 }
 
 test "ascii helpers fold case" {

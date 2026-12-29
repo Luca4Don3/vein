@@ -189,6 +189,17 @@ pub fn basic_auth(user: str, pass: str) -> str {
     std.enc.base64_str(bytes, .Standard)
 }
 
+/// Verify a `Proxy-Authorization` value against the configured Basic credentials.
+/// The scheme name is case-insensitive; the base64 token itself is not.
+pub fn basic_auth_ok(got: Option<str>, user: str, pass: str) -> bool {
+    if got is .Some(v) {
+        if starts_with_ignore_ascii(v, "basic ") {
+            return ct_eq(v[6..].trim(), basic_auth(user, pass))
+        }
+    }
+    false
+}
+
 pub fn upstream_connect(host: str, port: u16, user: str, pass: str) -> Vec<u8> {
     let authority = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
     let out = std.bytes.Bytes.with_capacity(256)
@@ -273,6 +284,14 @@ pub fn auth_required() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"vein\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     out.into_vec()
+}
+
+test "http basic auth token is case sensitive" {
+    assert basic_auth_ok(.Some("Basic YWxpY2U6czNjcmV0"), "alice", "s3cret")
+    assert basic_auth_ok(.Some("basic YWxpY2U6czNjcmV0"), "alice", "s3cret")
+    assert !basic_auth_ok(.Some("Basic yWxpY2U6czNjcmV0"), "alice", "s3cret")
+    assert !basic_auth_ok(.None, "alice", "s3cret")
+    assert !basic_auth_ok(.Some("Bearer YWxpY2U6czNjcmV0"), "alice", "s3cret")
 }
 
 test "upstream CONNECT authorization is parseable" {

@@ -4,8 +4,7 @@ namespace vein
 pub const TOKEN_UDP_CLIENT: u64 = 1 << 60
 pub const TOKEN_UDP_UPSTREAM: u64 = 1 << 59
 
-priv fn bind_ephemeral_udp(bind_ip: std.sys.Ipv4Addr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
-    let addr = std.sys.SocketAddr.v4(bind_ip, 0)
+priv fn bind_ephemeral_udp(addr: std.sys.SocketAddr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(addr)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(fd) = fd_opt else { return .None }
     let raw = std.os.into_raw(move fd)
@@ -20,26 +19,56 @@ priv fn bind_ephemeral_udp(bind_ip: std.sys.Ipv4Addr) -> Option<(i32, std.sys.So
     .Some((raw, bound))
 }
 
+/// A UDP relay only accepts datagrams from the socket that completed the TCP
+/// association: pin the first source and reject every other peer afterwards.
+priv fn udp_peer_allowed(s: Session, from: std.sys.SocketAddr) -> bool {
+    if s.udp_peer is .Some(peer) {
+        return peer.text() == from.text()
+    }
+    if s.src_ip is .Some(ip) {
+        return ip.text() == from.ip().text()
+    }
+    true
+}
+
+priv fn remember_udp_dest(mut dests: Vec<str>, addr: std.sys.SocketAddr) {
+    let text = addr.text()
+    if dests.contains(text) { return }
+    if dests.len() >= 16 { dests.clear() }
+    dests.push(text)
+}
+
+/// Policy or capability failure on the UDP path: never fall back to a direct
+/// send, because that would silently bypass the configured outbound.
+priv fn udp_drop(mut srv: Server, mut s: Session, name: str, why: str) needs { std.sys.Stdio } {
+    srv.stats.rejected += 1
+    if !s.udp_warned {
+        srv.logger.log(.Warning, "[UDP] outbound $name: $why; dropping flow")
+        s.udp_warned = true
+    }
+}
+
 /// Start a SOCKS5 UDP ASSOCIATE relay for session `s`.
 pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
-    let bind_ip = if s.src_ip is .Some(.V4(v4)) {
-        let oct = v4.octets()
-        if oct[0] == 127 {
-            std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
-        } else {
-            std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    // Bind the relay to the local address the client reached so BND.ADDR is
+    // reachable instead of 0.0.0.0. Unknown locals fall back to loopback.
+    let local = getsockname_addr(s.client)
+    let client_addr = if local is .Some(la) {
+        match la.ip() {
+            .V4(v4) => std.sys.SocketAddr.v4(v4, 0),
+            .V6(v6) => std.sys.SocketAddr.v6(v6, 0),
         }
     } else {
-        std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
     }
-    let .Some(c_pair) = bind_ephemeral_udp(bind_ip) else {
+    let .Some(c_pair) = bind_ephemeral_udp(client_addr) else {
         s.to_client.push_bytes(reply(1))
         s.close_after_flush = true
         s.phase = .Closing
         return true
     }
     let any_ip = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
-    let .Some(u_pair) = bind_ephemeral_udp(any_ip) else {
+    let .Some(u_pair) = bind_ephemeral_udp(std.sys.SocketAddr.v4(any_ip, 0)) else {
         close_raw(c_pair.0)
         s.to_client.push_bytes(reply(1))
         s.close_after_flush = true
@@ -86,8 +115,14 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
     let _ = std.os.into_raw(move f)
     if got is .Some(info) {
         if info.len > 0 {
+            if !udp_peer_allowed(s, info.addr) {
+                srv.sessions.insert(id, s)
+                return
+            }
+            if s.udp_peer is .None {
+                s.udp_peer = .Some(info.addr)
+            }
             s.last_ms = now_ms()
-            s.udp_peer = .Some(info.addr)
             let raw = buf.view_of()[0..info.len]
             if parse_udp_packet(raw) is .Some(pkt) {
                 let dest = dest_for_socks(pkt.host, pkt.port, pkt.ip)
@@ -115,40 +150,61 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
                 let out = resolved.0
                 let sip_str = if s.src_ip is .Some(ip) { ip.text() } else { "-" }
                 srv.logger.log(.Info, "[UDP] $sip_str:${s.src_port} --> ${dest.host}:${dest.port} match ${s.matched} using ${out.name}")
-                if out.kind is .Reject {
-                    srv.stats.rejected += 1
-                } else if out.kind is .Shadowsocks {
-                    if parse_ss_cipher(out.cipher) is .Some(c) {
-                        if !c.is_2022() {
-                            if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
-                                let salt_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(c.key_len())?) } catch { std.os.Errno { .. } => .None }
-                                if salt_opt is .Some(salt) {
-                                    let payload = raw[pkt.payload_offset..]
-                                    let enc = std.bytes.Bytes.with_capacity(c.key_len() + payload.len() + 64)
-                                    if ss_udp_encrypt(c, out.pass, salt, dest.host, dest.port, payload, mut enc) {
-                                        s.udp_ss_addr = .Some(ss_addr)
-                                        s.udp_ss_cipher = c
-                                        s.udp_ss_pass = out.pass.clone()
-                                        let uf = std.os.from_raw(s.udp_up_fd)
-                                        let sent = try { std.sys.Net.send_to(uf, ss_addr, enc.view_of())? } catch { std.sys.IoError { .. } => 0 }
-                                        let _ = std.os.into_raw(move uf)
-                                        srv.stats.up_bytes += sent
-                                        s.up_bytes += sent
-                                    }
-                                }
-                            }
+                match out.kind {
+                    .Reject => {
+                        srv.stats.rejected += 1
+                    },
+                    .Direct => {
+                        s.udp_ss_addr = .None
+                        if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
+                            let payload = raw[pkt.payload_offset..]
+                            let uf = std.os.from_raw(s.udp_up_fd)
+                            let sent = try { std.sys.Net.send_to(uf, target_addr, payload)? } catch { std.sys.IoError { .. } => 0 }
+                            let _ = std.os.into_raw(move uf)
+                            srv.stats.up_bytes += sent
+                            s.up_bytes += sent
+                            remember_udp_dest(mut s.udp_dests, target_addr)
+                        } else {
+                            udp_drop(mut srv, mut s, out.name, "cannot resolve destination")
                         }
-                    }
-                } else {
-                    s.udp_ss_addr = .None
-                    if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
-                        let payload = raw[pkt.payload_offset..]
-                        let uf = std.os.from_raw(s.udp_up_fd)
-                        let sent = try { std.sys.Net.send_to(uf, target_addr, payload)? } catch { std.sys.IoError { .. } => 0 }
-                        let _ = std.os.into_raw(move uf)
-                        srv.stats.up_bytes += sent
-                        s.up_bytes += sent
-                    }
+                    },
+                    .Shadowsocks => {
+                        if parse_ss_cipher(out.cipher) is .Some(c) {
+                            if !c.is_2022() {
+                                if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
+                                    let salt_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(c.key_len())?) } catch { std.os.Errno { .. } => .None }
+                                    if salt_opt is .Some(salt) {
+                                        let payload = raw[pkt.payload_offset..]
+                                        let enc = std.bytes.Bytes.with_capacity(c.key_len() + payload.len() + 64)
+                                        if ss_udp_encrypt(c, out.pass, salt, dest.host, dest.port, payload, mut enc) {
+                                            s.udp_dests.clear()
+                                            s.udp_ss_addr = .Some(ss_addr)
+                                            s.udp_ss_cipher = c
+                                            s.udp_ss_pass = out.pass.clone()
+                                            let uf = std.os.from_raw(s.udp_up_fd)
+                                            let sent = try { std.sys.Net.send_to(uf, ss_addr, enc.view_of())? } catch { std.sys.IoError { .. } => 0 }
+                                            let _ = std.os.into_raw(move uf)
+                                            srv.stats.up_bytes += sent
+                                            s.up_bytes += sent
+                                        } else {
+                                            udp_drop(mut srv, mut s, out.name, "encrypt failed")
+                                        }
+                                    } else {
+                                        udp_drop(mut srv, mut s, out.name, "random salt failed")
+                                    }
+                                } else {
+                                    udp_drop(mut srv, mut s, out.name, "cannot resolve server")
+                                }
+                            } else {
+                                udp_drop(mut srv, mut s, out.name, "Shadowsocks 2022 UDP is not implemented")
+                            }
+                        } else {
+                            udp_drop(mut srv, mut s, out.name, "unsupported Shadowsocks cipher")
+                        }
+                    },
+                    .Socks5 | .Http | .Vless => {
+                        udp_drop(mut srv, mut s, out.name, "outbound does not support UDP")
+                    },
                 }
             }
         }
@@ -171,14 +227,21 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
     let _ = std.os.into_raw(move uf)
     if got is .Some(info) {
         if info.len > 0 {
-            s.last_ms = now_ms()
+            let source = info.addr.text()
+            let is_ss = if s.udp_ss_addr is .Some(ss_addr) {
+                source == ss_addr.text()
+            } else {
+                false
+            }
             if s.udp_peer is .Some(peer) {
-                let raw = buf.view_of()[0..info.len]
-                let is_ss = if s.udp_ss_addr is .Some(ss_addr) {
-                    info.addr.text() == ss_addr.text()
-                } else {
-                    false
+                // Only accept replies from an address this session actually
+                // contacted; otherwise any host could inject UDP payloads.
+                if !is_ss && !s.udp_dests.contains(source) {
+                    srv.sessions.insert(id, s)
+                    return
                 }
+                s.last_ms = now_ms()
+                let raw = buf.view_of()[0..info.len]
                 if is_ss {
                     let plain = std.bytes.Bytes.with_capacity(raw.len())
                     if ss_udp_decrypt(s.udp_ss_cipher, s.udp_ss_pass, raw, mut plain) is .Some(inner) {
@@ -203,4 +266,21 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
         }
     }
     srv.sessions.insert(id, s)
+}
+
+test "udp peer is pinned and destinations are remembered" {
+    let s = Session.new(1, -1, .Socks5, "", "")
+    let a = std.sys.SocketAddr.parse("127.0.0.1:5353")?
+    let b = std.sys.SocketAddr.parse("127.0.0.2:5353")?
+    s.src_ip = .Some(.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?))
+    assert udp_peer_allowed(s, a)
+    assert !udp_peer_allowed(s, b)
+    s.udp_peer = .Some(a)
+    assert udp_peer_allowed(s, a)
+    assert !udp_peer_allowed(s, b)
+    let dests: Vec<str> = []
+    remember_udp_dest(mut dests, b)
+    assert dests.contains("127.0.0.2:5353")
+    remember_udp_dest(mut dests, b)
+    assert dests.len() == 1
 }

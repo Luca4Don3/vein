@@ -179,25 +179,32 @@ priv fn skip_dns_name(buf: [u8], start: u64) -> Option<u64> {
     .None
 }
 
-/// Extract minimum cache TTL (in ms, clamped to 5s..3600s) from a DNS response.
+/// Extract the minimum cache TTL (ms, clamped to 5s..3600s) from a successful
+/// DNS response. Returns 0 for failures, empty NOERROR and TTL 0 (not cacheable).
 pub fn response_min_ttl_ms(buf: [u8]) -> u64 {
     if buf.len() < 12 {
-        return 30_000
+        return 0
     }
     let flags = std.bytes.load_u16_be(buf, 2)
-    if (flags & 0x0f) == 3 {
+    let rcode = (flags & 0x0f).to_u64()
+    if rcode == 3 {
         // NXDOMAIN negative cache: 10s
         return 10_000
+    }
+    // Never cache SERVFAIL/REFUSED/FORMERR/NOTIMP; a transient upstream
+    // failure must not be replayed to clients for the whole cache window.
+    if rcode != 0 {
+        return 0
     }
     let qd = std.bytes.load_u16_be(buf, 4).to_u64()
     let an = std.bytes.load_u16_be(buf, 6).to_u64()
     if an == 0 {
-        return 30_000
+        return 0
     }
     let p: u64 = 12
     for _i in 0..qd {
-        let .Some(next) = skip_dns_name(buf, p) else { return 30_000 }
-        if next + 4 > buf.len() { return 30_000 }
+        let .Some(next) = skip_dns_name(buf, p) else { return 0 }
+        if next + 4 > buf.len() { return 0 }
         p = next + 4
     }
     let found = false
@@ -215,7 +222,10 @@ pub fn response_min_ttl_ms(buf: [u8]) -> u64 {
         p = next + 10 + rdlen
     }
     if !found {
-        return 30_000
+        return 0
+    }
+    if min_ttl == 0 {
+        return 0
     }
     let clamped = std.num.clamp(min_ttl, 5, 3600)
     clamped * 1000
@@ -328,4 +338,13 @@ test "servfail rcode" {
     let .Some(q) = build_query(3, "x.test", 1) else { assert false; return }
     let resp = build_error(q, 2)
     assert std.bytes.load_u16_be(resp, 2) == 0x8182
+}
+
+test "dns failures and zero TTL are not cacheable" {
+    let q = build_query(2, "fail.test", 1) ?? []
+    assert response_min_ttl_ms(build_error(q, 2)) == 0
+    assert response_min_ttl_ms(build_error(q, 5)) == 0
+    assert response_min_ttl_ms(build_error(q, 0)) == 0
+    let zero = build_a(q, std.sys.Ipv4Addr.parse("1.2.3.4")?, 0u32)
+    assert response_min_ttl_ms(zero) == 0
 }

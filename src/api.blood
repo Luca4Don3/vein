@@ -17,6 +17,10 @@ pub struct ConfigReloadReq {
     pub path: str = ""
 }
 
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
 priv fn json_escape(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     for i in 0..s.len() {
@@ -31,6 +35,10 @@ priv fn json_escape(mut out: std.bytes.Bytes, s: str) {
             out.push_str("\\r")
         } else if c == '\t' {
             out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
         } else {
             out.push_byte(c)
         }
@@ -629,9 +637,9 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if srv.cfg.api_secret.len() > 0 {
         let ok = if bearer_token(head_bytes) is .Some(tok) {
-            tok == srv.cfg.api_secret
+            ct_eq(tok, srv.cfg.api_secret)
         } else if query_param_str(query, "token") is .Some(tok) {
-            tok == srv.cfg.api_secret
+            ct_eq(tok, srv.cfg.api_secret)
         } else {
             false
         }
@@ -748,6 +756,9 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
                 srv.pm.record_success(ob.name, 1, now_ms())
                 return http_reply(mut s, 200, "OK", "{\"delay\":1}")
             }
+            if url.len() > 0 && parse_probe_http_url(url) is .None {
+                return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid probe url\"}")
+            }
             let in_flight = start_probe(mut srv, mut poll, ob, url, timeout, s.id)
             if in_flight {
                 s.phase = .ApiWait
@@ -820,4 +831,14 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
 test "url_decode handles percent-encoding" {
     assert url_decode("My%20Proxy%2F1") == "My Proxy/1"
     assert url_decode("plain") == "plain"
+}
+
+test "json_escape escapes control characters" {
+    let raw = std.bytes.Bytes.with_capacity(3)
+    raw.push_byte('a')
+    raw.push_byte(1u8)
+    raw.push_byte('b')
+    let out = std.bytes.Bytes.with_capacity(32)
+    json_escape(mut out, raw.into_str_lossy())
+    assert out.into_str_lossy() == "\"a\\u0001b\""
 }

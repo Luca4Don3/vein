@@ -54,9 +54,24 @@ pub fn ProbeManager.new(interval_ms: u64) -> ProbeManager {
     }
 }
 
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20u8 || c == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
 /// Parse `http://host[:port][/path]` for end-to-end delay probing.
+/// Rejects control characters so a decoded query parameter cannot inject
+/// headers or a request line into the probe request.
 pub fn parse_probe_http_url(url: str) -> Option<(str, u16, str)> {
     let s = url.trim()
+    if s.len() > 2048 || has_control(s) {
+        return .None
+    }
     if !starts_with_ignore_ascii(s, "http://") {
         return .None
     }
@@ -617,4 +632,14 @@ test "parse_probe_http_url parses host, port and path" {
     let .Some(c) = parse_probe_http_url("http://example.com") else { assert false; return }
     assert c.0 == "example.com" && c.1 == 80 && c.2 == "/"
     assert parse_probe_http_url("https://example.com") is .None
+    let crlf = std.bytes.Bytes.with_capacity(64)
+    crlf.push_str("http://example.com/")
+    crlf.push_byte(13u8)
+    crlf.push_byte(10u8)
+    crlf.push_str("X-Evil: 1")
+    assert parse_probe_http_url(crlf.into_str_lossy()) is .None
+    let long = std.bytes.Bytes.with_capacity(2100)
+    long.push_str("http://example.com/")
+    for _i in 0..2100 { long.push_byte('a') }
+    assert parse_probe_http_url(long.into_str_lossy()) is .None
 }

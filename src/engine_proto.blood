@@ -423,9 +423,7 @@ pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session
                     .Ok(req) => {
                         let need = s.auth_user.len() > 0
                         if need {
-                            let want = "Basic ${basic_auth(s.auth_user, s.auth_pass)}"
-                            let got = proxy_authorization(s.inbuf.view_of())
-                            let ok = if got is .Some(v) { eq_ignore_ascii(v, want) } else { false }
+                            let ok = basic_auth_ok(proxy_authorization(s.inbuf.view_of()), s.auth_user, s.auth_pass)
                             if !ok {
                                 s.to_client.push_bytes(auth_required())
                                 s.close_after_flush = true

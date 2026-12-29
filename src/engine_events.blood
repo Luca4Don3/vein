@@ -180,6 +180,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
             if !flush_client(mut s) { return false }
         }
     }
+    if s.close_after_flush && s.to_client.len() == 0 { return false }
     if s.upstream_eof && s.to_client.len() == 0 { return false }
     true
 }
