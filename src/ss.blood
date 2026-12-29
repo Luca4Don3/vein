@@ -511,3 +511,116 @@ test "shadowsocks target address encoding" {
     let dom = ss_encode_addr("example.com", 80)
     assert dom.len() == 1 + 1 + 11 + 2 && dom[0] == 3 && dom[1] == 11 && dom[13] == 0 && dom[14] == 80
 }
+
+pub struct SsUdpAddr {
+    pub host: str
+    pub port: u16
+    pub ip: Option<std.sys.IpAddr>
+    pub consumed: u64
+}
+
+/// Decode a Shadowsocks target address (`[ATYP][ADDR][PORT]`).
+pub fn ss_decode_addr(buf: [u8]) -> Option<SsUdpAddr> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let atyp = buf[0]
+    if atyp == 1 {
+        if buf.len() < 7 { return .None }
+        let ip = std.sys.Ipv4Addr.from_octets([buf[1], buf[2], buf[3], buf[4]])
+        let port = ((buf[5].to_u16()) << 8) | buf[6].to_u16()
+        .Some(SsUdpAddr { host: ip.text(), port: port, ip: .Some(.V4(ip)), consumed: 7 })
+    } else if atyp == 4 {
+        if buf.len() < 19 { return .None }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
+            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
+        ])
+        let port = ((buf[17].to_u16()) << 8) | buf[18].to_u16()
+        .Some(SsUdpAddr { host: ip.text(), port: port, ip: .Some(.V6(ip)), consumed: 19 })
+    } else if atyp == 3 {
+        let n = buf[1].to_u64()
+        if n == 0 || buf.len() < 2 + n + 2 { return .None }
+        let at = 2 + n
+        let port = ((buf[at].to_u16()) << 8) | buf[at + 1].to_u16()
+        .Some(SsUdpAddr { host: bytes_text(buf[2..at]), port: port, ip: .None, consumed: at + 2 })
+    } else {
+        .None
+    }
+}
+
+/// Encrypt one Shadowsocks AEAD-1 UDP packet: `[salt][AEAD(ATYP|ADDR|PORT|payload)]`.
+pub fn ss_udp_encrypt(cipher: SsCipher, password: str, salt: [u8], host: str, port: u16, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if cipher.is_2022() {
+        return false
+    }
+    let klen = cipher.key_len()
+    if salt.len() != klen {
+        return false
+    }
+    let master = ss_evp_bytes_to_key(std.bytes.of_str(password), klen)
+    let subkey = ss_hkdf_sha1(master, salt, std.bytes.of_str("ss-subkey"), klen)
+    let addr = ss_encode_addr(host, port)
+    let plain = std.bytes.Bytes.with_capacity(addr.len() + payload.len())
+    plain.push_bytes(addr)
+    if payload.len() > 0 {
+        plain.push_bytes(payload)
+    }
+    out.push_bytes(salt)
+    let nonce = [0u8; 12]
+    aead_seal(cipher, subkey, nonce, plain.view_of(), mut out)
+}
+
+/// Decrypt one Shadowsocks AEAD-1 UDP packet into `plain_out` and decode the inner address header.
+pub fn ss_udp_decrypt(cipher: SsCipher, password: str, packet: [u8], mut plain_out: std.bytes.Bytes) -> Option<SsUdpAddr> {
+    if cipher.is_2022() {
+        return .None
+    }
+    let klen = cipher.key_len()
+    if packet.len() <= klen + SS_TAG_LEN + 4 {
+        return .None
+    }
+    let salt = packet[0..klen]
+    let master = ss_evp_bytes_to_key(std.bytes.of_str(password), klen)
+    let subkey = ss_hkdf_sha1(master, salt, std.bytes.of_str("ss-subkey"), klen)
+    let nonce = [0u8; 12]
+    if !aead_open(cipher, subkey, nonce, packet[klen..], mut plain_out) {
+        return .None
+    }
+    ss_decode_addr(plain_out.view_of())
+}
+
+test "shadowsocks AEAD UDP encrypt/decrypt round-trip and tamper detection" {
+    let ciphers: Vec<SsCipher> = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
+    for c in ciphers {
+        let salt: Vec<u8> = []
+        for i in 0..c.key_len() { salt.push((i + 3).to_u8()) }
+        let pkt_v4 = std.bytes.Bytes.new()
+        assert ss_udp_encrypt(c, "udp-pass", salt, "1.2.3.4", 53, std.bytes.of_str("dns-q"), mut pkt_v4)
+        let plain_v4 = std.bytes.Bytes.new()
+        let .Some(a4) = ss_udp_decrypt(c, "udp-pass", pkt_v4.view_of(), mut plain_v4) else { assert false; return }
+        assert a4.host == "1.2.3.4" && a4.port == 53 && a4.ip is .Some(_)
+        assert bytes_text(plain_v4.view_of()[a4.consumed..]) == "dns-q"
+
+        let pkt_dom = std.bytes.Bytes.new()
+        assert ss_udp_encrypt(c, "udp-pass", salt, "dns.google", 5353, std.bytes.of_str("hi"), mut pkt_dom)
+        let plain_dom = std.bytes.Bytes.new()
+        let .Some(ad) = ss_udp_decrypt(c, "udp-pass", pkt_dom.view_of(), mut plain_dom) else { assert false; return }
+        assert ad.host == "dns.google" && ad.port == 5353 && ad.ip is .None
+        assert bytes_text(plain_dom.view_of()[ad.consumed..]) == "hi"
+
+        let pkt_v6 = std.bytes.Bytes.new()
+        assert ss_udp_encrypt(c, "udp-pass", salt, "2001:db8::1", 443, std.bytes.of_str("v6"), mut pkt_v6)
+        let plain_v6 = std.bytes.Bytes.new()
+        let .Some(a6) = ss_udp_decrypt(c, "udp-pass", pkt_v6.view_of(), mut plain_v6) else { assert false; return }
+        assert a6.host == "2001:db8::1" && a6.port == 443 && a6.ip is .Some(_)
+        assert bytes_text(plain_v6.view_of()[a6.consumed..]) == "v6"
+
+        // Tampered tag is rejected
+        let bad = pkt_v4.into_vec()
+        let last = bad.len() - 1
+        bad[last] = bad[last] ^ 0x01u8
+        let dump = std.bytes.Bytes.new()
+        assert ss_udp_decrypt(c, "udp-pass", bad, mut dump) is .None
+    }
+}

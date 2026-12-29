@@ -170,3 +170,192 @@ test "ws frame encode and masked client ping/close decode" {
     inbuf.push_bytes([0x88u8, 0x80u8, 0u8, 0u8, 0u8, 0u8])
     assert ws_decode_client_frame(mut inbuf) is .Close
 }
+
+/// Build an HTTP/1.1 WebSocket client upgrade request (`network: ws`).
+pub fn ws_client_handshake_req(host_header: str, path: str, client_key: str) -> Vec<u8> {
+    let p = path.trim()
+    let norm = if p.len() == 0 {
+        "/"
+    } else if p.byte(0) == '/' {
+        p.clone()
+    } else {
+        "/$p"
+    }
+    let out = std.bytes.Bytes.with_capacity(192 + host_header.len() + norm.len())
+    out.push_str("GET ")
+    out.push_str(norm)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host_header)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    out.push_str(client_key)
+    out.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    out.into_vec()
+}
+
+/// Verify an HTTP/1.1 101 Switching Protocols response and `Sec-WebSocket-Accept`.
+pub fn ws_verify_server_handshake(buf: [u8], client_key: str) -> HttpReplyResult {
+    let .Some(end) = header_end(buf) else { return .NeedMore }
+    let rep = match parse_http_response(buf) {
+        .NeedMore => return .NeedMore,
+        .Bad => return .Bad,
+        .Ok(r) => r,
+    }
+    if rep.status != 101 {
+        return .Bad
+    }
+    let want = ws_accept_key(client_key)
+    let text = bytes_text(buf[0..end])
+    let ok = for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "sec-websocket-accept:") {
+            if t[21..].trim() == want {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if ok {
+        .Ok(HttpReply { status: 101, consumed: rep.consumed })
+    } else {
+        .Bad
+    }
+}
+
+/// Encode a masked client-to-server RFC 6455 frame (`FIN=1 | opcode`).
+pub fn ws_encode_client_frame(opcode: u8, payload: [u8], mask: [u8; 4], mut out: std.bytes.Bytes) {
+    out.push_byte(0x80u8 | (opcode & 0x0fu8))
+    let len = payload.len()
+    if len < 126 {
+        out.push_byte(0x80u8 | len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(len)
+    }
+    out.push_bytes(mask)
+    for i in 0..len {
+        out.push_byte(payload[i] ^ mask[i & 3])
+    }
+}
+
+/// Encode a masked binary WebSocket frame using OS randomness for the 4-byte mask.
+pub fn ws_encode_client_binary_rand(payload: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    let mb: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(4)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(m) = mb else { return false }
+    let mask = [m[0], m[1], m[2], m[3]]
+    ws_encode_client_frame(0x02u8, payload, mask, mut out)
+    true
+}
+
+@derive(Copy)
+pub enum WsStreamStep { Open, Closed, Invalid }
+
+/// Decode as many complete server-to-client WebSocket frames as available in `raw_in`.
+pub fn ws_decode_server_stream(mut raw_in: std.bytes.Bytes, mut app_out: std.bytes.Bytes, mut pong_out: std.bytes.Bytes) -> WsStreamStep needs { std.sys.Random } {
+    loop {
+        let view = raw_in.view_of()
+        if view.len() < 2 {
+            return .Open
+        }
+        let opcode = view[0] & 0x0fu8
+        let masked = (view[1] & 0x80u8) != 0
+        let len7 = (view[1] & 0x7fu8).to_u64()
+        let pos: u64 = 2
+        let payload_len: u64 = 0
+        if len7 < 126 {
+            payload_len = len7
+        } else if len7 == 126 {
+            if view.len() < 4 { return .Open }
+            payload_len = std.bytes.load_u16_be(view, 2).to_u64()
+            pos = 4
+        } else {
+            if view.len() < 10 { return .Open }
+            payload_len = std.bytes.load_u64_be(view, 2)
+            if payload_len > 4_194_304 { return .Invalid }
+            pos = 10
+        }
+        let mask_at = pos
+        if masked { pos += 4 }
+        let total = pos + payload_len
+        if view.len() < total {
+            return .Open
+        }
+        if opcode == 0x08u8 {
+            raw_in.consume(total)
+            return .Closed
+        }
+        if opcode == 0x09u8 {
+            let p: Vec<u8> = []
+            for i in 0..payload_len {
+                let b = view[pos + i]
+                p.push(if masked { b ^ view[mask_at + (i & 3)] } else { b })
+            }
+            let mb: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(4)?) } catch { std.os.Errno { .. } => .None }
+            if mb is .Some(m) {
+                ws_encode_client_frame(0x0au8, p, [m[0], m[1], m[2], m[3]], mut pong_out)
+            }
+            raw_in.consume(total)
+            continue
+        }
+        if opcode == 0x0au8 {
+            raw_in.consume(total)
+            continue
+        }
+        if opcode == 0x00u8 || opcode == 0x01u8 || opcode == 0x02u8 {
+            if masked {
+                for i in 0..payload_len {
+                    app_out.push_byte(view[pos + i] ^ view[mask_at + (i & 3)])
+                }
+            } else if payload_len > 0 {
+                app_out.push_bytes(view[pos..total])
+            }
+            raw_in.consume(total)
+            continue
+        }
+        raw_in.consume(total)
+        return .Invalid
+    }
+}
+
+test "ws client handshake build and verify" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let req = bytes_text(ws_client_handshake_req("ws.example.com", "tunnel", key))
+    assert req.starts_with("GET /tunnel HTTP/1.1\r\n")
+    assert req.contains("Host: ws.example.com\r\n")
+    let resp = ws_handshake_response(key)
+    let trailing = std.bytes.of_str("extra")
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(resp)
+    wire.push_bytes(trailing)
+    match ws_verify_server_handshake(wire.view_of(), key) {
+        .Ok(r) => assert r.status == 101 && r.consumed == resp.len(),
+        _ => assert false,
+    }
+    let bad = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong\r\n\r\n")
+    assert ws_verify_server_handshake(bad, key) is .Bad
+}
+
+test "ws client binary mask and server stream decode with ping" {
+    let cframe = std.bytes.Bytes.new()
+    ws_encode_client_frame(0x02u8, std.bytes.of_str("hello"), [1u8, 2u8, 3u8, 4u8], mut cframe)
+    match ws_decode_client_frame(mut cframe) {
+        .Text => assert true,
+        _ => assert false,
+    }
+    assert cframe.len() == 0
+
+    let raw_in = std.bytes.Bytes.new()
+    ws_encode_frame(0x09u8, std.bytes.of_str("pk"), mut raw_in)
+    ws_encode_frame(0x02u8, std.bytes.of_str("payload"), mut raw_in)
+    let app_out = std.bytes.Bytes.new()
+    let pong_out = std.bytes.Bytes.new()
+    let st = provide { std.sys.Random.Live } {
+        ws_decode_server_stream(mut raw_in, mut app_out, mut pong_out)
+    }
+    assert st is .Open
+    assert app_out.into_str_lossy() == "payload"
+    assert pong_out.len() > 2 && pong_out.byte(0) == 0x8au8 && (pong_out.byte(1) & 0x80u8) != 0
+}

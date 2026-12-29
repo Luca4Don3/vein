@@ -6,7 +6,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: vein CONFIG.json")
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Signals, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 0 {
         usage()
@@ -65,8 +65,22 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
     }
     let .Some(srv) = server_opt else { return 1 }
     srv.config_path = path
-    std.sys.Stdio.eprintln("vein: ready (mode=${srv.pm.mode.name()})")
-    let err = run(mut srv, mut poll)
-    std.sys.Stdio.eprintln("vein: stopped ($err)")
-    1
+    let sig_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vein: signals: $kind")
+            shutdown_server(mut srv, mut poll)
+            std.sys.Poll.close(mut poll) ?? ()
+            return 1
+        },
+    }
+    let .Some(sigs) = sig_opt else { return 1 }
+    if std.sys.Signals.poll_fd(sigs) is .Some(bfd) {
+        let _ = watch(mut poll, bfd.raw_fd(), TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+    }
+    srv.logger.log(.Info, "vein: ready (mode=${srv.pm.mode.name()})")
+    let code = run(mut srv, mut poll, move sigs)
+    std.sys.Poll.close(mut poll) ?? ()
+    code
 }

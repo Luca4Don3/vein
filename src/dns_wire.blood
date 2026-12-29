@@ -158,6 +158,84 @@ pub fn set_id(mut buf: Vec<u8>, id: u16) {
     }
 }
 
+priv fn skip_dns_name(buf: [u8], start: u64) -> Option<u64> {
+    let at = start
+    let guard: u64 = 0
+    while at < buf.len() && guard < 128 {
+        let n = buf[at].to_u64()
+        if n == 0 {
+            return .Some(at + 1)
+        }
+        if (n & 0xc0) == 0xc0 {
+            if at + 2 > buf.len() { return .None }
+            return .Some(at + 2)
+        }
+        if (n & 0xc0) != 0 || n > 63 || at + 1 + n > buf.len() {
+            return .None
+        }
+        at = at + 1 + n
+        guard += 1
+    }
+    .None
+}
+
+/// Extract minimum cache TTL (in ms, clamped to 5s..3600s) from a DNS response.
+pub fn response_min_ttl_ms(buf: [u8]) -> u64 {
+    if buf.len() < 12 {
+        return 30_000
+    }
+    let flags = std.bytes.load_u16_be(buf, 2)
+    if (flags & 0x0f) == 3 {
+        // NXDOMAIN negative cache: 10s
+        return 10_000
+    }
+    let qd = std.bytes.load_u16_be(buf, 4).to_u64()
+    let an = std.bytes.load_u16_be(buf, 6).to_u64()
+    if an == 0 {
+        return 30_000
+    }
+    let p: u64 = 12
+    for _i in 0..qd {
+        let .Some(next) = skip_dns_name(buf, p) else { return 30_000 }
+        if next + 4 > buf.len() { return 30_000 }
+        p = next + 4
+    }
+    let found = false
+    let min_ttl: u64 = 3600
+    for _i in 0..an {
+        let .Some(next) = skip_dns_name(buf, p) else { break }
+        if next + 10 > buf.len() { break }
+        let ttl = std.bytes.load_u32_be(buf, next + 4).to_u64()
+        let rdlen = std.bytes.load_u16_be(buf, next + 8).to_u64()
+        if next + 10 + rdlen > buf.len() { break }
+        if !found || ttl < min_ttl {
+            min_ttl = ttl
+            found = true
+        }
+        p = next + 10 + rdlen
+    }
+    if !found {
+        return 30_000
+    }
+    let clamped = std.num.clamp(min_ttl, 5, 3600)
+    clamped * 1000
+}
+
+test "response_min_ttl_ms parses compressed answers and clamps TTL" {
+    let q = build_query(1, "example.com", 1) ?? []
+    let r1 = build_a(q, std.sys.Ipv4Addr.parse("1.2.3.4")?, 120u32)
+    assert response_min_ttl_ms(r1) == 120_000
+
+    let r_low = build_a(q, std.sys.Ipv4Addr.parse("1.2.3.4")?, 1u32)
+    assert response_min_ttl_ms(r_low) == 5_000
+
+    let r_high = build_a(q, std.sys.Ipv4Addr.parse("1.2.3.4")?, 99999u32)
+    assert response_min_ttl_ms(r_high) == 3_600_000
+
+    let nx = build_nxdomain(q)
+    assert response_min_ttl_ms(nx) == 10_000
+}
+
 /// Read the first A record address from a DNS response.
 priv fn first_a(buf: [u8]) -> Option<std.sys.Ipv4Addr> {
     if buf.len() < 12 {

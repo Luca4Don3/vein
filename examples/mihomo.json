@@ -40,13 +40,25 @@
       "server": "10.0.0.5",
       "port": 443,
       "uuid": "550e8400-e29b-41d4-a716-446655440000"
+    },
+    {
+      "name": "vless-ws",
+      "kind": "vless",
+      "server": "10.0.0.6",
+      "port": 80,
+      "uuid": "550e8400-e29b-41d4-a716-446655440000",
+      "network": "ws",
+      "ws_path": "/ws-tunnel",
+      "ws_host": "cdn.example.com"
     }
   ],
   "proxy_groups": [
     {
       "name": "Auto",
       "kind": "url-test",
-      "proxies": ["ss-hk", "ss-jp", "socks-us", "vless-sg"],
+      "proxies": ["ss-hk", "ss-jp", "socks-us", "vless-sg", "vless-ws"],
+      "url": "http://www.gstatic.com/generate_204",
+      "interval_s": 300,
       "tolerance_ms": 100
     },
     {
@@ -63,7 +75,7 @@
     {
       "name": "Proxy",
       "kind": "select",
-      "proxies": ["Auto", "Fallback", "Balance", "ss-hk", "ss-jp", "socks-us", "vless-sg", "direct"]
+      "proxies": ["Auto", "Fallback", "Balance", "ss-hk", "ss-jp", "socks-us", "vless-sg", "vless-ws", "direct"]
     }
   ],
   "geoip": {

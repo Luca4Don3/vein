@@ -40,9 +40,11 @@ through as opaque bytes.
   - `shadowsocks` (`ss`) AEAD & **Shadowsocks 2022 (BLAKE3)** upstream supporting
     `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`,
     `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, and
-    `2022-blake3-chacha20-poly1305` (using Blood `std.crypto` and `std.hash.blake3`).
+    `2022-blake3-chacha20-poly1305` (plus Shadowsocks AEAD-1 **UDP relay**).
   - `vless` v0 TCP outbound (`uuid`, IPv4/IPv6/domain addressing, and response
     addon header stripping).
+  - **RFC 6455 WebSocket client transport** (`network: "ws"`, `ws-opts` path and
+    `Host` header) for outbound proxies.
 - **Proxy Groups & Routing Modes** (Mihomo-style)
   - `mode`: `rule`, `global`, or `direct` (switchable live via `PATCH /configs`).
   - `select`: manual proxy selector (switchable live via `PUT /proxies/:name`).
@@ -62,13 +64,13 @@ through as opaque bytes.
     untouched stream.
   - DNS question names are parsed for the resolver and for diagnostics/tests.
 - **DNS**
-  - UDP listener with static `hosts` (IPv4 A, IPv6 AAAA, and wildcard patterns),
-    ordered domain→upstream rules, response cache, per-query timeout and `SERVFAIL`
-    on upstream failure.
+  - UDP **and TCP (RFC 1035)** listeners with static `hosts` (IPv4 A, IPv6 AAAA,
+    and wildcard patterns), ordered domain→upstream rules, multi-upstream
+    **failover**, real RR min-TTL caching, per-query timeout and `SERVFAIL` on
+    upstream failure.
   - **Fake-IP** (`fake_ip`, `fake_ip_range`, `fake_ip_filter`): allocates synthetic
     IPv4 addresses from a configured CIDR (default `198.18.0.1/16`) and reverse-maps
     them back to the original domain before routing and dialing.
-  - TCP DNS is not implemented.
 - **Operations & Mihomo-compatible REST Controller**
   - JSON **and Mihomo YAML** (`.yaml`/`.yml`) config support with schema validation
     and clear startup errors (see [examples/mihomo.yaml](examples/mihomo.yaml) and
@@ -80,9 +82,13 @@ through as opaque bytes.
     `GET /providers/rules`, `GET/DELETE /connections`, `DELETE /connections/:id`,
     `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
   - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
-    and `GET /memory` (1 Hz JSON push frames with Ping/Pong and Close handling).
-  - Non-blocking active TCP delay probing (periodic background sweep + on-demand
-    `/proxies/:name/delay`).
+    `GET /memory`, and `GET /logs` (real-time structured log stream with
+    `?level=`, plus REST `GET /logs`).
+  - **POSIX signal handling**: `SIGHUP` live config reload and `SIGINT`/`SIGTERM`
+    graceful shutdown via Blood `std.sys.Signals`.
+  - Non-blocking active delay probing: fast TCP connect **and** end-to-end HTTP
+    `url-test` probes (`GET /proxies/:name/delay?url=...&timeout=...`) through
+    any outbound (including SS/VLESS/WS) with timestamped delay history ring.
   - Per-session idle timeout, connect timeout, non-blocking relay, backpressure
     and half-close handling; 1 MiB transfers verified byte-for-byte.
 
@@ -224,7 +230,8 @@ src/engine.blood        listener setup, event loop, accept, sessions, stats
 src/engine_events.blood client/upstream state machine, WS/API, timeouts
 src/engine_proto.blood  handshake driving, routing, dial, upstream protocols
 src/api.blood           Mihomo-compatible REST/WS controller & hot-reload
-src/ws.blood            RFC 6455 WebSocket handshake and frame codec
+src/ws.blood            RFC 6455 WebSocket server/client handshake and framing
+src/logger.blood        bounded ring-buffer logger backing stderr and /logs
 src/groups.blood        proxy groups (select/fallback/load-balance/url-test)
 src/probe.blood         non-blocking active TCP delay prober
 src/ss.blood            Shadowsocks AEAD & Shadowsocks 2022 (BLAKE3) codec

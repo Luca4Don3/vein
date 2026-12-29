@@ -69,14 +69,60 @@ pub struct ProxyGroup {
     pub rr_index: u64
     pub strategy: str
     pub tolerance_ms: u64
+    pub url: str
+    pub interval_s: u64
 }
 
 @derive(Copy)
+pub struct DelaySample {
+    pub ts_sec: u64
+    pub delay_ms: u64
+}
+
 pub struct ProxyHealth {
     pub alive: bool
     pub delay_ms: u64
     pub failures: u64
     pub last_check_ms: u64
+    pub hist_len: u8
+    pub hist_pos: u8
+    pub history: [DelaySample; 8]
+}
+
+priv fn empty_health() -> ProxyHealth {
+    let z = DelaySample { ts_sec: 0, delay_ms: 0 }
+    ProxyHealth {
+        alive: true,
+        delay_ms: 0,
+        failures: 0,
+        last_check_ms: 0,
+        hist_len: 0,
+        hist_pos: 0,
+        history: [z; 8],
+    }
+}
+
+priv fn push_sample(mut h: ProxyHealth, ts_sec: u64, delay_ms: u64) {
+    let idx = (h.hist_pos & 7u8).to_u64()
+    h.history[idx] = DelaySample { ts_sec: ts_sec, delay_ms: delay_ms }
+    h.hist_pos = (h.hist_pos + 1u8) & 7u8
+    if h.hist_len < 8u8 {
+        h.hist_len += 1u8
+    }
+}
+
+/// Return recent delay samples ordered oldest -> newest (up to 8).
+pub fn ProxyHealth.recent_samples(h: ProxyHealth) -> Vec<DelaySample> {
+    let out: Vec<DelaySample> = []
+    let count = h.hist_len.to_u64()
+    if count == 0 {
+        return out
+    }
+    let start = if h.hist_len < 8u8 { 0u64 } else { h.hist_pos.to_u64() }
+    for i in 0..count {
+        out.push(h.history[(start + i) & 7u64])
+    }
+    out
 }
 
 pub struct ProxyManager {
@@ -114,12 +160,14 @@ pub fn build_proxy_manager(cfgs: Vec<ProxyGroupCfg>, outbounds: Vec<Outbound>, m
             rr_index: 0,
             strategy: if strat.len() == 0 { "round-robin" } else { strat },
             tolerance_ms: c.tolerance_ms,
+            url: c.url.trim().clone(),
+            interval_s: c.interval_s,
         })
         order.push(c.name.clone())
     }
     let health: Map<str, ProxyHealth> = Map.new()
     for o in outbounds {
-        health.insert(o.name.clone(), ProxyHealth { alive: true, delay_ms: 0, failures: 0, last_check_ms: 0 })
+        health.insert(o.name.clone(), empty_health())
     }
     let global_target = if groups.contains("GLOBAL") {
         "GLOBAL"
@@ -162,17 +210,23 @@ pub fn ProxyManager.delay_of(pm: ProxyManager, name: str) -> u64 {
 
 pub fn ProxyManager.record_success(mut pm: ProxyManager, name: str, delay_ms: u64, now: u64) {
     let d = if delay_ms == 0 { 1 } else { delay_ms }
-    pm.health.insert(name.clone(), ProxyHealth { alive: true, delay_ms: d, failures: 0, last_check_ms: now })
+    let h = pm.health.remove(name) ?? empty_health()
+    h.alive = true
+    h.delay_ms = d
+    h.failures = 0
+    h.last_check_ms = now
+    push_sample(mut h, now / 1000, d)
+    pm.health.insert(name.clone(), h)
 }
 
 pub fn ProxyManager.record_failure(mut pm: ProxyManager, name: str, now: u64) {
-    let prev = pm.health.get_cloned(name) ?? ProxyHealth { alive: true, delay_ms: 0, failures: 0, last_check_ms: 0 }
-    pm.health.insert(name.clone(), ProxyHealth {
-        alive: false,
-        delay_ms: 0,
-        failures: prev.failures + 1,
-        last_check_ms: now,
-    })
+    let h = pm.health.remove(name) ?? empty_health()
+    h.alive = false
+    h.delay_ms = 0
+    h.failures += 1
+    h.last_check_ms = now
+    push_sample(mut h, now / 1000, 0)
+    pm.health.insert(name.clone(), h)
 }
 
 pub fn ProxyManager.select_proxy(mut pm: ProxyManager, group_name: str, proxy_name: str) -> bool {
@@ -280,7 +334,7 @@ pub fn ProxyManager.resolve(mut pm: ProxyManager, target: str, host: str, outbou
             break
         }
     }
-    let fallback = find_outbound(outbounds, "direct") ?? Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" }
+    let fallback = find_outbound(outbounds, "direct") ?? Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "", network: "tcp", ws_path: "/", ws_host: "" }
     (fallback, chain)
 }
 

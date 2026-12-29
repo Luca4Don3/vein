@@ -71,8 +71,8 @@ pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool nee
     true
 }
 
-/// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP & UDP rules).
-pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+/// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, and SS AEAD UDP).
+pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
     let s = sess
@@ -113,9 +113,34 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
                 s.matched = dec.matched.clone()
                 let resolved = srv.pm.resolve(dec.outbound, dest.host, srv.outbounds)
                 let out = resolved.0
+                let sip_str = if s.src_ip is .Some(ip) { ip.text() } else { "-" }
+                srv.logger.log(.Info, "[UDP] $sip_str:${s.src_port} --> ${dest.host}:${dest.port} match ${s.matched} using ${out.name}")
                 if out.kind is .Reject {
                     srv.stats.rejected += 1
+                } else if out.kind is .Shadowsocks {
+                    if parse_ss_cipher(out.cipher) is .Some(c) {
+                        if !c.is_2022() {
+                            if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
+                                let salt_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(c.key_len())?) } catch { std.os.Errno { .. } => .None }
+                                if salt_opt is .Some(salt) {
+                                    let payload = raw[pkt.payload_offset..]
+                                    let enc = std.bytes.Bytes.with_capacity(c.key_len() + payload.len() + 64)
+                                    if ss_udp_encrypt(c, out.pass, salt, dest.host, dest.port, payload, mut enc) {
+                                        s.udp_ss_addr = .Some(ss_addr)
+                                        s.udp_ss_cipher = c
+                                        s.udp_ss_pass = out.pass.clone()
+                                        let uf = std.os.from_raw(s.udp_up_fd)
+                                        let sent = try { std.sys.Net.send_to(uf, ss_addr, enc.view_of())? } catch { std.sys.IoError { .. } => 0 }
+                                        let _ = std.os.into_raw(move uf)
+                                        srv.stats.up_bytes += sent
+                                        s.up_bytes += sent
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
+                    s.udp_ss_addr = .None
                     if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
                         let payload = raw[pkt.payload_offset..]
                         let uf = std.os.from_raw(s.udp_up_fd)
@@ -131,7 +156,7 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
     srv.sessions.insert(id, s)
 }
 
-/// Forward one UDP reply from destination -> SOCKS5 client wrapped in a SOCKS5 UDP header.
+/// Forward one UDP reply from destination (or SS AEAD UDP server) -> SOCKS5 client.
 pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
@@ -148,13 +173,32 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
         if info.len > 0 {
             s.last_ms = now_ms()
             if s.udp_peer is .Some(peer) {
-                let wrapped = build_udp_packet(info.addr, buf.view_of()[0..info.len])
-                let cf = std.os.from_raw(s.udp_client_fd)
-                let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
-                let _ = std.os.into_raw(move cf)
-                let _ = sent
-                srv.stats.down_bytes += info.len
-                s.down_bytes += info.len
+                let raw = buf.view_of()[0..info.len]
+                let is_ss = if s.udp_ss_addr is .Some(ss_addr) {
+                    info.addr.text() == ss_addr.text()
+                } else {
+                    false
+                }
+                if is_ss {
+                    let plain = std.bytes.Bytes.with_capacity(raw.len())
+                    if ss_udp_decrypt(s.udp_ss_cipher, s.udp_ss_pass, raw, mut plain) is .Some(inner) {
+                        let wrapped = build_udp_packet_dest(inner.host, inner.port, inner.ip, plain.view_of()[inner.consumed..])
+                        let cf = std.os.from_raw(s.udp_client_fd)
+                        let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                        let _ = std.os.into_raw(move cf)
+                        let _ = sent
+                        srv.stats.down_bytes += wrapped.len()
+                        s.down_bytes += wrapped.len()
+                    }
+                } else {
+                    let wrapped = build_udp_packet(info.addr, raw)
+                    let cf = std.os.from_raw(s.udp_client_fd)
+                    let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                    let _ = std.os.into_raw(move cf)
+                    let _ = sent
+                    srv.stats.down_bytes += info.len
+                    s.down_bytes += info.len
+                }
             }
         }
     }

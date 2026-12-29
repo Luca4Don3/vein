@@ -122,25 +122,50 @@ pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, 
     }
 }
 
+/// Append an outbound payload to `s.to_up`, wrapping it in a masked WS binary frame when `s.has_ws`.
+pub fn send_up_payload(mut s: Session, data: [u8]) -> bool needs { std.sys.Random } {
+    if data.len() == 0 {
+        return true
+    }
+    if s.has_ws {
+        ws_encode_client_binary_rand(data, mut s.to_up)
+    } else {
+        s.to_up.push_bytes(data)
+        true
+    }
+}
+
 /// The TCP connection is established; start the proxy handshake or relay.
 pub fn upstream_connected(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let .Some(out) = s.out else { return fail_session(mut poll, mut s, 502) }
     let now = now_ms()
     let delay = if now >= s.connect_start_ms { now - s.connect_start_ms } else { 1 }
     srv.pm.record_success(out.name, delay, now)
+    if out.network == "ws" && !s.has_ws {
+        let kb: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => .None }
+        let .Some(raw_k) = kb else { return fail_session(mut poll, mut s, 502) }
+        let key = std.enc.base64_str(raw_k, .Standard)
+        let host_hdr = if out.ws_host.len() > 0 { out.ws_host.clone() } else { "${out.server}:${out.port}" }
+        s.ws_key = key.clone()
+        s.phase = .UpWs
+        s.to_up.clear()
+        s.to_up.push_bytes(ws_client_handshake_req(host_hdr, out.ws_path, key))
+        let _ = flush_up(mut s, mut srv.stats)
+        return true
+    }
     match out.kind {
         .Direct => finish_success(mut s, mut srv.stats),
         .Socks5 => {
             s.phase = .UpSocksHello
             s.to_up.clear()
-            s.to_up.push_bytes(client_greeting(out.user.len() > 0))
+            if !send_up_payload(mut s, client_greeting(out.user.len() > 0)) { return fail_session(mut poll, mut s, 502) }
             let _ = flush_up(mut s, mut srv.stats)
             true
         },
         .Http => {
             s.phase = .UpHttp
             s.to_up.clear()
-            s.to_up.push_bytes(upstream_connect(s.dest.host, s.dest.port, out.user, out.pass))
+            if !send_up_payload(mut s, upstream_connect(s.dest.host, s.dest.port, out.user, out.pass)) { return fail_session(mut poll, mut s, 502) }
             let _ = flush_up(mut s, mut srv.stats)
             true
         },
@@ -165,15 +190,17 @@ pub fn upstream_connected(mut srv: Server, mut poll: std.sys.Poller, mut s: Sess
 
 /// Hand staged bytes to the relay, answer the client, and drop the buffers that
 /// only the handshake and sniff phases used.
-priv fn enter_relay(mut s: Session, now_unix: u64) {
+priv fn enter_relay(mut s: Session, now_unix: u64) needs { std.sys.Random } {
     if s.has_ss {
         let init_plain = std.bytes.Bytes.with_capacity(s.head_out.len() + s.pending.len())
         if s.is_forward {
             init_plain.push_bytes(s.head_out.view_of())
         }
         init_plain.push_bytes(s.pending.view_of())
+        let framed = std.bytes.Bytes.with_capacity(init_plain.len() + 128)
+        let _ = s.ss.encrypt_initial(s.dest.host, s.dest.port, init_plain.view_of(), now_unix, mut framed)
         s.to_up.clear()
-        let _ = s.ss.encrypt_initial(s.dest.host, s.dest.port, init_plain.view_of(), now_unix, mut s.to_up)
+        let _ = send_up_payload(mut s, framed.view_of())
         if !s.is_forward {
             if s.in_kind is .Http {
                 s.to_client.push_bytes(connect_response(true))
@@ -189,8 +216,10 @@ priv fn enter_relay(mut s: Session, now_unix: u64) {
                 init_plain.push_bytes(s.head_out.view_of())
             }
             init_plain.push_bytes(s.pending.view_of())
+            let framed = std.bytes.Bytes.with_capacity(init_plain.len() + 300)
+            let _ = vless_encode_request(uuid, s.dest.host, s.dest.port, init_plain.view_of(), mut framed)
             s.to_up.clear()
-            let _ = vless_encode_request(uuid, s.dest.host, s.dest.port, init_plain.view_of(), mut s.to_up)
+            let _ = send_up_payload(mut s, framed.view_of())
         }
         if !s.is_forward {
             if s.in_kind is .Http {
@@ -200,11 +229,13 @@ priv fn enter_relay(mut s: Session, now_unix: u64) {
             }
         }
     } else if s.is_forward {
+        let init_plain = std.bytes.Bytes.with_capacity(s.head_out.len() + s.pending.len())
+        init_plain.push_bytes(s.head_out.view_of())
+        init_plain.push_bytes(s.pending.view_of())
         s.to_up.clear()
-        s.to_up.push_bytes(s.head_out.view_of())
-        s.to_up.push_bytes(s.pending.view_of())
+        let _ = send_up_payload(mut s, init_plain.view_of())
     } else {
-        s.to_up.push_bytes(s.pending.view_of())
+        let _ = send_up_payload(mut s, s.pending.view_of())
         if s.in_kind is .Http {
             s.to_client.push_bytes(connect_response(true))
         } else if s.in_kind is .Socks5 {
@@ -219,7 +250,7 @@ priv fn enter_relay(mut s: Session, now_unix: u64) {
 }
 
 /// Send the client its success response and flush buffered application bytes.
-pub fn finish_success(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net, std.sys.Clock } {
+pub fn finish_success(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     enter_relay(mut s, unix_secs())
     let _ = flush_up(mut s, mut stats)
     true
@@ -231,7 +262,9 @@ test "relay replays staged bytes and releases handshake buffers" {
     stage_inbuf(mut s)
     assert s.inbuf.len() == 0
     assert s.pending.len() == 3
-    enter_relay(mut s, 0)
+    provide { std.sys.Random.Live } {
+        enter_relay(mut s, 0)
+    }
     assert s.phase is .Relay
     assert s.to_up.len() == 3
     assert s.to_up.byte(0) == 7
@@ -273,6 +306,8 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
     s.out = .Some(out.clone())
     let used = srv.stats.by_out.get_cloned(out.name) ?? 0
     srv.stats.by_out.insert(out.name.clone(), used + 1)
+    let sip_str = if s.src_ip is .Some(ip) { ip.text() } else { "-" }
+    srv.logger.log(.Info, "[TCP] $sip_str:${s.src_port} --> ${s.dest.host}:${s.dest.port} match ${s.matched} using ${out.name}")
     if out.kind is .Reject {
         srv.stats.rejected += 1
         return reject_session(mut poll, mut s)
@@ -440,22 +475,37 @@ pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session
     }
 }
 
-/// Advance the SOCKS5/HTTP upstream handshake after a readable event.
-pub fn drive_upstream_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+/// Advance the WS/SOCKS5/HTTP upstream handshake after a readable event.
+pub fn drive_upstream_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
     loop {
         match s.phase {
+            .UpWs => {
+                match ws_verify_server_handshake(s.hs_in.view_of(), s.ws_key) {
+                    .NeedMore => return true,
+                    .Bad => return fail_upstream(mut poll, mut s, 502),
+                    .Ok(rep) => {
+                        s.hs_in.consume(rep.consumed)
+                        if s.hs_in.len() > 0 {
+                            s.ws_raw_in.push_bytes(s.hs_in.view_of())
+                            s.hs_in.clear()
+                        }
+                        s.has_ws = true
+                        return upstream_connected(mut srv, mut poll, mut s)
+                    },
+                }
+            },
             .UpSocksHello => {
                 if s.hs_in.len() < 2 { return true }
                 let method = parse_method(s.hs_in.view_of())
                 let .Some(m) = method else { return fail_upstream(mut poll, mut s, 502) }
                 s.hs_in.consume(2)
                 if m == 0 {
-                    s.to_up.push_bytes(client_request(s.dest.host, s.dest.port))
+                    if !send_up_payload(mut s, client_request(s.dest.host, s.dest.port)) { return fail_upstream(mut poll, mut s, 502) }
                     s.phase = .UpSocksRequest
                 } else if m == 2 {
                     let user = if s.out is .Some(o) { o.user.clone() } else { "" }
                     let pass = if s.out is .Some(o) { o.pass.clone() } else { "" }
-                    s.to_up.push_bytes(client_auth(user, pass))
+                    if !send_up_payload(mut s, client_auth(user, pass)) { return fail_upstream(mut poll, mut s, 502) }
                     s.phase = .UpSocksAuth
                 } else {
                     return fail_upstream(mut poll, mut s, 502)
@@ -468,7 +518,7 @@ pub fn drive_upstream_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s
                 let ok = s.hs_in.byte(1) == 0
                 s.hs_in.consume(2)
                 if !ok { return fail_upstream(mut poll, mut s, 502) }
-                s.to_up.push_bytes(client_request(s.dest.host, s.dest.port))
+                if !send_up_payload(mut s, client_request(s.dest.host, s.dest.port)) { return fail_upstream(mut poll, mut s, 502) }
                 s.phase = .UpSocksRequest
                 if !flush_up(mut s, mut srv.stats) { return fail_upstream(mut poll, mut s, 502) }
                 continue

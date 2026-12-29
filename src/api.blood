@@ -151,7 +151,6 @@ priv fn configs_json(srv: Server) -> str {
 
 priv fn push_outbound_json(mut out: std.bytes.Bytes, srv: Server, ob: Outbound) {
     let alive = srv.pm.is_alive(ob.name)
-    let delay = srv.pm.delay_of(ob.name)
     out.push_str("{\"name\":")
     json_escape(mut out, ob.name)
     out.push_str(",\"type\":")
@@ -159,10 +158,18 @@ priv fn push_outbound_json(mut out: std.bytes.Bytes, srv: Server, ob: Outbound) 
     out.push_str(",\"alive\":")
     out.push_str(if alive { "true" } else { "false" })
     out.push_str(",\"history\":[")
-    if delay > 0 {
-        out.push_str("{\"delay\":")
-        out.push_u64(delay)
-        out.push_byte('}')
+    if srv.pm.health.get_view(ob.name) is .Some(h) {
+        let samples = h.recent_samples()
+        let first = true
+        for sp in samples {
+            if !first { out.push_byte(',') }
+            out.push_str("{\"time\":\"")
+            out.push_u64(sp.ts_sec)
+            out.push_str("\",\"delay\":")
+            out.push_u64(sp.delay_ms)
+            out.push_byte('}')
+            first = false
+        }
     }
     out.push_str("]}")
 }
@@ -416,10 +423,35 @@ priv fn memory_json(srv: Server) -> str {
     out.into_str_lossy()
 }
 
+priv fn log_entry_json(e: LogEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(e.payload.len() + 36)
+    out.push_str("{\"type\":")
+    json_escape(mut out, e.level.name())
+    out.push_str(",\"payload\":")
+    json_escape(mut out, e.payload)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn logs_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"logs\":[")
+    let first = true
+    for e in srv.logger.entries {
+        if !first { out.push_byte(',') }
+        out.push_str(log_entry_json(e))
+        first = false
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
 priv fn upgrade_ws(mut s: Session, client_key: str, kind: WsStreamKind, initial_json: str, up: u64, down: u64, now: u64) -> bool needs { std.sys.Net } {
     s.inbuf.clear()
     s.to_client.push_bytes(ws_handshake_response(client_key))
-    ws_encode_text(initial_json, mut s.to_client)
+    if initial_json.len() > 0 {
+        ws_encode_text(initial_json, mut s.to_client)
+    }
     s.phase = .ApiWs
     s.ws_kind = kind
     s.ws_last_push_ms = now
@@ -429,14 +461,20 @@ priv fn upgrade_ws(mut s: Session, client_key: str, kind: WsStreamKind, initial_
     flush_client(mut s)
 }
 
-/// Push periodic JSON frames to all connected WebSocket API clients (1 Hz).
+/// Push periodic JSON frames to WebSocket API clients (1 Hz for stats, immediate for `/logs`).
 pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let now = now_ms()
     let ids: Vec<u64> = []
     for k in srv.sessions.keys_view() {
         if srv.sessions.get_view(k) is .Some(s) {
-            if s.phase is .ApiWs && now >= s.ws_last_push_ms && now - s.ws_last_push_ms >= 1000 {
-                ids.push(k)
+            if s.phase is .ApiWs {
+                if s.ws_kind is .Logs {
+                    if srv.logger.next_seq > s.ws_log_seq {
+                        ids.push(k)
+                    }
+                } else if now >= s.ws_last_push_ms && now - s.ws_last_push_ms >= 1000 {
+                    ids.push(k)
+                }
             }
         }
     }
@@ -444,6 +482,31 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         let held = srv.sessions.remove(id)
         let .Some(sess) = held else { continue }
         let s = sess
+        if s.ws_kind is .Logs {
+            if s.to_client.len() > srv.buffer {
+                close_fds(mut poll, s)
+                if srv.stats.active > 0 { srv.stats.active -= 1 }
+                continue
+            }
+            let min_rank = s.ws_log_level.rank()
+            let seq_from = s.ws_log_seq
+            for e in srv.logger.entries {
+                if e.seq >= seq_from && e.level.rank() >= min_rank {
+                    ws_encode_text(log_entry_json(e), mut s.to_client)
+                }
+            }
+            s.ws_log_seq = srv.logger.next_seq
+            s.ws_last_push_ms = now
+            s.last_ms = now
+            if flush_client(mut s) {
+                sync_interest(mut poll, mut s, srv.buffer)
+                srv.sessions.insert(id, s)
+            } else {
+                close_fds(mut poll, s)
+                if srv.stats.active > 0 { srv.stats.active -= 1 }
+            }
+            continue
+        }
         let payload = match s.ws_kind {
             .Traffic => {
                 let up_d = if srv.stats.up_bytes >= s.ws_prev_up { srv.stats.up_bytes - s.ws_prev_up } else { 0 }
@@ -454,7 +517,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             },
             .Connections => connections_json(srv),
             .Memory => memory_json(srv),
-            .None => "",
+            .Logs | .None => "",
         }
         if payload.len() == 0 {
             srv.sessions.insert(id, s)
@@ -542,12 +605,13 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
     srv.outbounds = new_outs
     srv.pm = new_pm
     srv.probes.interval_ms = new_cfg.timeouts.probe_interval_ms
+    srv.logger.set_level(new_cfg.log_level)
     srv.cfg = new_cfg
     srv.config_path = path.clone()
     .Ok(())
 }
 
-pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
     let raw = s.inbuf.view_of()
     let .Some(end) = header_end(raw) else { return false }
     let head_bytes = raw[0..end]
@@ -598,6 +662,15 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         }
         return http_reply(mut s, 200, "OK", body)
     }
+    if method == "GET" && path == "/logs" {
+        if ws_request_key(head_bytes) is .Some(ws_key) {
+            let lvl = if query_param_str(query, "level") is .Some(lv) { parse_log_level(lv) } else { srv.logger.min_level }
+            s.ws_log_level = lvl
+            s.ws_log_seq = srv.logger.next_seq
+            return upgrade_ws(mut s, ws_key, .Logs, "", 0, 0, now_ms())
+        }
+        return http_reply(mut s, 200, "OK", logs_json(srv))
+    }
     if method == "GET" && path == "/group" {
         return http_reply(mut s, 200, "OK", group_list_json(srv))
     }
@@ -643,6 +716,7 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         }
         if patch.log_level.len() > 0 {
             srv.cfg.log_level = patch.log_level.clone()
+            srv.logger.set_level(patch.log_level)
         }
         return http_reply(mut s, 204, "No Content", "")
     }
@@ -654,7 +728,11 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         if method == "GET" && rest.ends_with("/delay") {
             let name = url_decode(rest[0..(rest.len() - 6)])
             let timeout = query_param_u64(query, "timeout", 5000)
-            let target_ob: Option<Outbound> = if srv.pm.groups.contains(name) {
+            let url = query_param_str(query, "url") ?? ""
+            let target_ob: Option<Outbound> = if srv.pm.groups.get_view(name) is .Some(g) {
+                if url.len() == 0 {
+                    url = g.url.clone()
+                }
                 let resolved = srv.pm.resolve(name, "delay.test", srv.outbounds)
                 .Some(resolved.0)
             } else {
@@ -663,14 +741,14 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
             let .Some(ob) = target_ob else {
                 return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy not found\"}")
             }
-            if ob.kind is .Direct {
-                srv.pm.record_success(ob.name, 1, now_ms())
-                return http_reply(mut s, 200, "OK", "{\"delay\":1}")
-            }
             if ob.kind is .Reject {
                 return http_reply(mut s, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
             }
-            let in_flight = start_probe(mut srv, mut poll, ob, timeout, s.id)
+            if ob.kind is .Direct && url.len() == 0 {
+                srv.pm.record_success(ob.name, 1, now_ms())
+                return http_reply(mut s, 200, "OK", "{\"delay\":1}")
+            }
+            let in_flight = start_probe(mut srv, mut poll, ob, url, timeout, s.id)
             if in_flight {
                 s.phase = .ApiWait
                 return true

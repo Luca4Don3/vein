@@ -4,6 +4,7 @@ namespace vein
 pub const TOKEN_LISTENER: u64 = 1 << 63
 pub const TOKEN_DNS: u64 = 1 << 62
 pub const TOKEN_DNS_SERVER: u64 = 1 << 61
+pub const TOKEN_SIGNAL: u64 = 1 << 57
 pub const HANDSHAKE_MAX: u64 = 16384
 /// One handshake read. Kept small so the 4 KiB inbuf is enough for the common
 /// SOCKS/HTTP head and only grows for genuinely large ones.
@@ -13,7 +14,7 @@ pub const HANDSHAKE_READ: u64 = 4096
 /// 16 KiB read would reserve on an empty buffer.
 pub const RELAY_READ: u64 = 8192
 
-@derive(Copy) pub enum InKind { Socks5, Http, Mixed, Tproxy, Redirect, Api }
+@derive(Copy) pub enum InKind { Socks5, Http, Mixed, Tproxy, Redirect, Api, DnsTcp }
 
 pub fn InKind.name(k: InKind) -> str {
     match k {
@@ -23,6 +24,7 @@ pub fn InKind.name(k: InKind) -> str {
         .Tproxy => "tproxy",
         .Redirect => "redirect",
         .Api => "api",
+        .DnsTcp => "dns_tcp",
     }
 }
 
@@ -33,6 +35,7 @@ pub fn InKind.name(k: InKind) -> str {
     HttpRequest
     TproxySniff
     Connecting
+    UpWs
     UpSocksHello
     UpSocksAuth
     UpSocksRequest
@@ -43,10 +46,13 @@ pub fn InKind.name(k: InKind) -> str {
     ApiWait
     ApiWrite
     ApiWs
+    DnsTcpRead
+    DnsTcpWait
+    DnsTcpWrite
     Closing
 }
 
-@derive(Copy) pub enum WsStreamKind { None, Traffic, Connections, Memory }
+@derive(Copy) pub enum WsStreamKind { None, Traffic, Connections, Memory, Logs }
 
 pub struct Listener {
     pub fd: i32,
@@ -91,13 +97,21 @@ pub struct Session {
     pub ss: SsStream,
     pub has_vless: bool,
     pub vless_rx: VlessRx,
+    pub has_ws: bool,
+    pub ws_key: str,
+    pub ws_raw_in: std.bytes.Bytes,
     pub udp_client_fd: i32,
     pub udp_up_fd: i32,
     pub udp_peer: Option<std.sys.SocketAddr>,
+    pub udp_ss_addr: Option<std.sys.SocketAddr>,
+    pub udp_ss_cipher: SsCipher,
+    pub udp_ss_pass: str,
     pub ws_kind: WsStreamKind,
     pub ws_last_push_ms: u64,
     pub ws_prev_up: u64,
     pub ws_prev_down: u64,
+    pub ws_log_seq: u64,
+    pub ws_log_level: LogLevel,
     pub client_eof: bool,
     pub upstream_eof: bool,
     pub client_reg: bool,
@@ -124,6 +138,7 @@ pub struct Server {
     pub sessions: Map<u64, Session>,
     pub dns: DnsService,
     pub probes: ProbeManager,
+    pub logger: RingLogger,
     pub resolve_cache: Map<str, str>,
     pub next_id: u64,
     pub stats: Stats,
@@ -136,6 +151,7 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         .Http => Phase.HttpRequest,
         .Tproxy | .Redirect => Phase.TproxySniff,
         .Api => Phase.ApiRead,
+        .DnsTcp => Phase.DnsTcpRead,
     }
     Session {
         id: id,
@@ -162,13 +178,21 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         ss: SsStream.empty(),
         has_vless: false,
         vless_rx: VlessRx.new(),
+        has_ws: false,
+        ws_key: "",
+        ws_raw_in: std.bytes.Bytes.new(),
         udp_client_fd: -1,
         udp_up_fd: -1,
         udp_peer: .None,
+        udp_ss_addr: .None,
+        udp_ss_cipher: .Aes128Gcm,
+        udp_ss_pass: "",
         ws_kind: .None,
         ws_last_push_ms: 0,
         ws_prev_up: 0,
         ws_prev_down: 0,
+        ws_log_seq: 0,
+        ws_log_level: .Info,
         client_eof: false,
         upstream_eof: false,
         client_reg: false,
@@ -263,6 +287,25 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Ma
         if !watch(mut poll, dns.fd, TOKEN_DNS_SERVER, std.sys.Interest.of(.Readable)) {
             fail std.sys.io(std.sys.IoKind.Invalid, "dns")
         }
+        // Also bind TCP DNS listener (RFC 1035) on the same address and port
+        if parse_ip(cfg.dns.listen.trim()) is .Some(dip) {
+            let tcp_addr = match dip {
+                .V4(v) => std.sys.SocketAddr.v4(v, cfg.dns.port),
+                .V6(v) => std.sys.SocketAddr.v6(v, cfg.dns.port),
+            }
+            let tfd = std.sys.Net.listen(tcp_addr, std.sys.ListenOptions {})?
+            let traw = std.os.into_raw(move tfd)
+            if !set_nonblocking_raw(traw) {
+                close_raw(traw)
+                fail std.sys.io(std.sys.IoKind.Invalid, "dns-tcp")
+            }
+            let tidx = listeners.len()
+            if !watch(mut poll, traw, TOKEN_LISTENER | tidx, std.sys.Interest.of(.Readable)) {
+                close_raw(traw)
+                fail std.sys.io(std.sys.IoKind.Invalid, "dns-tcp")
+            }
+            listeners.push(Listener { fd: traw, kind: .DnsTcp, name: "dns-tcp", user: "", pass: "" })
+        }
     }
     let buffer = std.num.clamp(cfg.timeouts.buffer_kib, 8, 1024) * 1024
     Server {
@@ -275,6 +318,7 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Ma
         sessions: Map.new(),
         dns: dns,
         probes: ProbeManager.new(cfg.timeouts.probe_interval_ms),
+        logger: RingLogger.new(256, cfg.log_level),
         resolve_cache: Map.new(),
         next_id: 1,
         stats: new_stats(),
@@ -287,11 +331,11 @@ priv fn token_of(id: u64, upstream: bool) -> u64 {
 }
 
 priv fn client_interest(s: Session, cap: u64) -> std.sys.Interest {
-    let readable = if s.phase is .Closing | .ApiWrite | .ApiWait { false } else {
+    let readable = if s.phase is .Closing | .ApiWrite | .ApiWait | .DnsTcpWait | .DnsTcpWrite { false } else {
         if s.client_eof { false } else {
             if s.phase is .Relay {
                 s.to_up.len() < cap
-            } else if s.phase is .Connecting | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+            } else if s.phase is .Connecting | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
                 s.pending.len() < cap
             } else {
                 s.inbuf.len() < HANDSHAKE_MAX
@@ -308,7 +352,7 @@ priv fn upstream_interest(s: Session, cap: u64) -> std.sys.Interest {
     if s.upstream < 0 || s.upstream_eof {
         return std.sys.Interest.empty()
     }
-    let readable = if s.phase is .Relay | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+    let readable = if s.phase is .Relay | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
         s.to_client.len() < cap
     } else {
         false
@@ -422,7 +466,50 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { 
     }
 }
 
-pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+priv fn finish_tcp_dns(mut srv: Server, mut poll: std.sys.Poller, tcp_session_id: u64, resp: [u8]) needs { std.sys.Poll, std.sys.Net } {
+    let held = srv.sessions.remove(tcp_session_id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    s.to_client.push_u16_be(resp.len().to_u16())
+    s.to_client.push_bytes(resp)
+    s.phase = .DnsTcpWrite
+    s.close_after_flush = true
+    if flush_client(mut s) && s.to_client.len() > 0 {
+        sync_interest(mut poll, mut s, srv.buffer)
+        srv.sessions.insert(tcp_session_id, s)
+    } else {
+        close_fds(mut poll, s)
+        if srv.stats.active > 0 { srv.stats.active -= 1 }
+    }
+}
+
+pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let sids: Vec<u64> = []
+    for k in srv.sessions.keys_view() { sids.push(k) }
+    for id in sids {
+        close_session(mut srv, mut poll, id)
+    }
+    let pids: Vec<u64> = []
+    for k in srv.probes.active.keys_view() { pids.push(k) }
+    for pid in pids {
+        if srv.probes.active.remove(pid) is .Some(p) {
+            unwatch(mut poll, p.fd)
+            close_raw(p.fd)
+        }
+    }
+    for l in srv.listeners {
+        unwatch(mut poll, l.fd)
+        close_raw(l.fd)
+    }
+    srv.listeners.clear()
+    if srv.dns.enabled {
+        unwatch(mut poll, srv.dns.fd)
+        srv.dns.close()
+        srv.dns.enabled = false
+    }
+}
+
+pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.os.Libc } {
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
@@ -430,37 +517,72 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs {
             .None
         } catch { err => .Some(err) }
         match failed {
-            .Some(err) => return err,
+            .Some(err) => {
+                srv.logger.log(.Error, "poll error: $err")
+                shutdown_server(mut srv, mut poll)
+                std.sys.Signals.close(move sigs) ?? ()
+                return 1
+            },
             .None => (),
         }
+        let saw_signal = false
         for i in 0..ready.len() {
             let raw = ready[i].token.raw
             let readable = ready[i].readable
             let writable = ready[i].writable
             let dead = ready[i].hangup || ready[i].error
-            if raw & TOKEN_LISTENER != 0 {
+            if raw == TOKEN_SIGNAL {
+                saw_signal = true
+            } else if raw & TOKEN_LISTENER != 0 {
                 accept_all(mut srv, mut poll, raw & (TOKEN_LISTENER - 1))
             } else if raw & TOKEN_DNS_SERVER != 0 {
                 if srv.dns.enabled { on_listen(mut srv.dns, mut poll) }
             } else if raw & TOKEN_DNS != 0 {
                 if srv.dns.enabled {
-                    on_upstream_reply(mut srv.dns, mut poll, raw & (TOKEN_DNS - 1))
+                    if on_upstream_reply(mut srv.dns, mut poll, raw & (TOKEN_DNS - 1)) is .Some(done) {
+                        finish_tcp_dns(mut srv, mut poll, done.0, done.1)
+                    }
                 }
             } else if raw & TOKEN_UDP_CLIENT != 0 {
                 on_udp_client(mut srv, raw & (TOKEN_UDP_CLIENT - 1))
             } else if raw & TOKEN_UDP_UPSTREAM != 0 {
                 on_udp_upstream(mut srv, raw & (TOKEN_UDP_UPSTREAM - 1))
             } else if raw & TOKEN_PROBE != 0 {
-                on_probe_event(mut srv, mut poll, raw & (TOKEN_PROBE - 1), dead)
+                on_probe_event(mut srv, mut poll, raw & (TOKEN_PROBE - 1), readable, writable, dead)
             } else {
                 handle_session(mut srv, mut poll, raw, readable, writable, dead)
+            }
+        }
+        if saw_signal {
+            loop {
+                let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sigs)? } catch { std.sys.IoError { .. } => .None }
+                match got {
+                    .Some(.Hup) => {
+                        if srv.config_path.len() > 0 {
+                            match reload_config(mut srv, srv.config_path.clone()) {
+                                .Ok(()) => srv.logger.log(.Info, "SIGHUP: config reloaded from ${srv.config_path}"),
+                                .Err(msg) => srv.logger.log(.Warning, "SIGHUP reload failed: $msg"),
+                            }
+                        }
+                    },
+                    .Some(.Int) | .Some(.Term) => {
+                        srv.logger.log(.Info, "shutting down gracefully")
+                        shutdown_server(mut srv, mut poll)
+                        std.sys.Signals.close(move sigs) ?? ()
+                        return 0
+                    },
+                    _ => break,
+                }
             }
         }
         expire_sessions(mut srv, mut poll)
         probe_tick(mut srv, mut poll)
         ws_tick(mut srv, mut poll)
         if srv.dns.enabled {
-            expire(mut srv.dns, mut poll, now_ms())
+            let timed_out = expire(mut srv.dns, mut poll, now_ms())
+            for done in timed_out {
+                finish_tcp_dns(mut srv, mut poll, done.0, done.1)
+            }
         }
     }
 }
@@ -493,6 +615,7 @@ pub fn Phase.name(p: Phase) -> str {
         .HttpRequest => "http_req",
         .TproxySniff => "sniff",
         .Connecting => "connecting",
+        .UpWs => "up_ws",
         .UpSocksHello => "up_socks_hello",
         .UpSocksAuth => "up_socks_auth",
         .UpSocksRequest => "up_socks_req",
@@ -503,6 +626,9 @@ pub fn Phase.name(p: Phase) -> str {
         .ApiWait => "api_wait",
         .ApiWrite => "api_write",
         .ApiWs => "api_ws",
+        .DnsTcpRead => "dns_tcp_read",
+        .DnsTcpWait => "dns_tcp_wait",
+        .DnsTcpWrite => "dns_tcp_write",
         .Closing => "closing",
     }
 }

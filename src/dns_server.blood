@@ -15,9 +15,12 @@ pub struct CachedDns {
 }
 
 pub struct PendingDns {
-    pub client: std.sys.SocketAddr,
+    pub client: Option<std.sys.SocketAddr>,
+    pub tcp_session_id: u64,
     pub client_id: u16,
     pub upstream: i32,
+    pub candidates: Vec<std.sys.SocketAddr>,
+    pub server_idx: u64,
     pub key: str,
     pub query: Vec<u8>,
     pub started_ms: u64,
@@ -231,7 +234,7 @@ pub fn DnsService.close(mut d: DnsService) needs { std.sys.Net } {
     }
 }
 
-pub fn DnsService.choose(d: DnsService, name: str) -> Option<std.sys.SocketAddr> {
+pub fn DnsService.candidates(d: DnsService, name: str) -> Vec<std.sys.SocketAddr> {
     for s in d.splits {
         let hit = match s.kind {
             .Domain => name == s.value,
@@ -241,14 +244,15 @@ pub fn DnsService.choose(d: DnsService, name: str) -> Option<std.sys.SocketAddr>
             _ => false,
         }
         if hit {
-            return .Some(s.server)
+            return [s.server]
         }
     }
-    if d.servers.len() > 0 {
-        .Some(d.servers[0])
-    } else {
-        .None
-    }
+    d.servers.clone()
+}
+
+priv fn DnsService.choose(d: DnsService, name: str) -> Option<std.sys.SocketAddr> {
+    let list = d.candidates(name)
+    if list.len() > 0 { .Some(list[0]) } else { .None }
 }
 
 priv fn lookup_host(d: DnsService, name: str) -> Option<str> {
@@ -283,31 +287,25 @@ priv fn register(mut poll: std.sys.Poller, fd: i32, raw_token: u64) -> bool need
     }
 }
 
-/// Answer one client datagram, from hosts, Fake-IP, cache, or a fresh upstream query.
-pub fn handle_datagram(mut d: DnsService, mut poll: std.sys.Poller, from: std.sys.SocketAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(q) = parse_query(data) else { return }
-    let now = now_ms()
+priv fn answer_sync(mut d: DnsService, data: [u8], now: u64) -> Option<Vec<u8>> {
+    let .Some(q) = parse_query(data) else { return .None }
     if lookup_host(d, q.name) is .Some(text) {
         if q.qtype == 1 {
             if parse_ip(text) is .Some(.V4(ip)) {
-                send_reply(d, from, build_a(data, ip, 60u32))
-                return
+                return .Some(build_a(data, ip, 60u32))
             }
         } else if q.qtype == 28 {
             if parse_ip(text) is .Some(.V6(ip)) {
-                send_reply(d, from, build_aaaa(data, ip, 60u32))
-                return
+                return .Some(build_aaaa(data, ip, 60u32))
             }
         }
     }
     if d.fake_ip.enabled && !d.fake_ip.is_filtered(q.name) {
         if q.qtype == 1 {
             let ip = d.fake_ip.alloc(q.name)
-            send_reply(d, from, build_a(data, ip, 1u32))
-            return
+            return .Some(build_a(data, ip, 1u32))
         } else if q.qtype == 28 {
-            send_reply(d, from, build_error(data, 0))
-            return
+            return .Some(build_error(data, 0))
         }
     }
     let key = "${q.name}|${q.qtype}"
@@ -316,83 +314,177 @@ pub fn handle_datagram(mut d: DnsService, mut poll: std.sys.Poller, from: std.sy
             if hit.expires_ms > now {
                 let resp = hit.response
                 set_id(mut resp, q.id)
-                send_reply(d, from, resp)
-                return
+                return .Some(resp)
             } else {
                 let _ = d.cache.remove(key)
             }
         }
     }
-    let .Some(server) = d.choose(q.name) else {
-        send_reply(d, from, build_error(data, 2))
-        return
-    }
-    let qid = d.next_id
-    d.next_id += 1
-    let wire_id = (qid & 0xffff).to_u16()
-    let .Some(outq) = build_query(wire_id, q.name, q.qtype) else { return }
-    let upstream = try { std.sys.dial_udp(server)? } catch { std.sys.IoError { kind: _, path: _ } => {
-        send_reply(d, from, build_error(data, 2))
-        return
-    } }
-    let ufd = std.os.into_raw(move upstream)
-    let uf = std.os.from_raw(ufd)
-    std.sys.Net.set_nonblocking(uf, true) ?? ()
-    let sent = try { std.sys.Net.send(uf, outq)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
-    let _ = std.os.into_raw(move uf)
-    if !sent {
-        std.sys.Net.close_quiet(std.os.from_raw(ufd))
-        send_reply(d, from, build_error(data, 2))
-        return
-    }
-    if !register(mut poll, ufd, DNS_TOKEN_BASE | qid) {
-        std.sys.Net.close_quiet(std.os.from_raw(ufd))
-        send_reply(d, from, build_error(data, 2))
-        return
-    }
-    let qcopy: Vec<u8> = []
-    qcopy.push_bytes(data)
-    d.pending.insert(qid, PendingDns { client: from, client_id: q.id, upstream: ufd, key: key, query: qcopy, started_ms: now })
+    .None
 }
 
-/// Read one upstream DNS reply, cache it, restore the client id and forward it.
-pub fn on_upstream_reply(mut d: DnsService, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn dispatch_upstream(mut d: DnsService, mut poll: std.sys.Poller, client: Option<std.sys.SocketAddr>, tcp_session_id: u64, data: [u8], now: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(q) = parse_query(data) else { return .None }
+    if answer_sync(mut d, data, now) is .Some(ans) {
+        return .Some(ans)
+    }
+    let cands = d.candidates(q.name)
+    if cands.len() == 0 {
+        return .Some(build_error(data, 2))
+    }
+    let key = "${q.name}|${q.qtype}"
+    let idx: u64 = 0
+    while idx < cands.len() {
+        let server = cands[idx]
+        let qid = d.next_id
+        d.next_id += 1
+        let wire_id = (qid & 0xffff).to_u16()
+        let .Some(outq) = build_query(wire_id, q.name, q.qtype) else { return .None }
+        let up_opt: Option<std.os.Fd> = try { .Some(std.sys.dial_udp(server)?) } catch { std.sys.IoError { kind: _, path: _ } => .None }
+        let .Some(upstream) = up_opt else {
+            idx += 1
+            continue
+        }
+        let ufd = std.os.into_raw(move upstream)
+        let uf = std.os.from_raw(ufd)
+        std.sys.Net.set_nonblocking(uf, true) ?? ()
+        let sent = try { std.sys.Net.send(uf, outq)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+        let _ = std.os.into_raw(move uf)
+        if !sent {
+            std.sys.Net.close_quiet(std.os.from_raw(ufd))
+            idx += 1
+            continue
+        }
+        if !register(mut poll, ufd, DNS_TOKEN_BASE | qid) {
+            std.sys.Net.close_quiet(std.os.from_raw(ufd))
+            idx += 1
+            continue
+        }
+        let qcopy: Vec<u8> = []
+        qcopy.push_bytes(data)
+        d.pending.insert(qid, PendingDns {
+            client: client,
+            tcp_session_id: tcp_session_id,
+            client_id: q.id,
+            upstream: ufd,
+            candidates: cands,
+            server_idx: idx,
+            key: key,
+            query: qcopy,
+            started_ms: now,
+        })
+        return .None
+    }
+    .Some(build_error(data, 2))
+}
+
+/// Answer one client UDP datagram, from hosts, Fake-IP, cache, or a fresh upstream query.
+pub fn handle_datagram(mut d: DnsService, mut poll: std.sys.Poller, from: std.sys.SocketAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = now_ms()
+    if dispatch_upstream(mut d, mut poll, .Some(from), 0, data, now) is .Some(resp) {
+        send_reply(d, from, resp)
+    }
+}
+
+/// Start resolving one TCP DNS query. Returns immediate response bytes when answered from hosts/Fake-IP/cache.
+pub fn handle_tcp_dns_query(mut d: DnsService, mut poll: std.sys.Poller, tcp_session_id: u64, data: [u8]) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    dispatch_upstream(mut d, mut poll, .None, tcp_session_id, data, now_ms())
+}
+
+/// Read one upstream DNS reply, cache it with real RR min-TTL, restore id and forward (or return TCP completion).
+pub fn on_upstream_reply(mut d: DnsService, mut poll: std.sys.Poller, id: u64) -> Option<(u64, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let held = d.pending.remove(id)
-    let .Some(p) = held else { return }
+    let .Some(p) = held else { return .None }
     std.sys.Poll.deregister(mut poll, p.upstream) ?? ()
     let buf = std.bytes.Bytes.with_capacity(4096)
     let uf = std.os.from_raw(p.upstream)
     let got = try { std.sys.Net.recv_upto(uf, mut buf, 4096)? } catch { std.sys.IoError { kind: _, path: _ } => 0 }
     let _ = std.os.into_raw(move uf)
     std.sys.Net.close_quiet(std.os.from_raw(p.upstream))
-    if got == 0 {
-        send_reply(d, p.client, build_error(p.query, 2))
-        return
+    let resp = if got == 0 {
+        build_error(p.query, 2)
+    } else {
+        let r = buf.into_vec()
+        if d.cache_enabled {
+            if d.cache.len() > 4096 { d.cache.clear() }
+            let ttl_ms = response_min_ttl_ms(r)
+            d.cache.insert(p.key.clone(), CachedDns { response: r.clone(), expires_ms: now_ms() + ttl_ms })
+        }
+        set_id(mut r, p.client_id)
+        r
     }
-    let resp = buf.into_vec()
-    if d.cache_enabled {
-        if d.cache.len() > 4096 { d.cache.clear() }
-        d.cache.insert(p.key.clone(), CachedDns { response: resp.clone(), expires_ms: now_ms() + 60_000 })
+    if p.tcp_session_id > 0 {
+        return .Some((p.tcp_session_id, resp))
     }
-    set_id(mut resp, p.client_id)
-    send_reply(d, p.client, resp)
+    if p.client is .Some(from) {
+        send_reply(d, from, resp)
+    }
+    .None
 }
 
-/// Close upstream queries that never answered.
-pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+/// Fail over timed-out upstream queries to the next candidate server, or emit SERVFAIL.
+/// Returns completed `(tcp_session_id, response)` pairs for TCP DNS clients.
+pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) -> Vec<(u64, Vec<u8>)> needs { std.sys.Poll, std.sys.Net } {
+    let tcp_done: Vec<(u64, Vec<u8>)> = []
     let ids: Vec<u64> = []
     for k in d.pending.keys_view() { ids.push(k) }
     for id in ids {
         let expired = if d.pending.get_view(id) is .Some(p) { now >= p.started_ms && now - p.started_ms > d.timeout_ms } else { false }
-        if expired {
-            let held = d.pending.remove(id)
-            if held is .Some(p) {
-                std.sys.Poll.deregister(mut poll, p.upstream) ?? ()
-                std.sys.Net.close_quiet(std.os.from_raw(p.upstream))
-                send_reply(d, p.client, build_error(p.query, 2))
+        if !expired { continue }
+        let held = d.pending.remove(id)
+        let .Some(p) = held else { continue }
+        std.sys.Poll.deregister(mut poll, p.upstream) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(p.upstream))
+
+        // Try next upstream candidate if available
+        let next_idx = p.server_idx + 1
+        let retried = false
+        while next_idx < p.candidates.len() {
+            let server = p.candidates[next_idx]
+            let .Some(q) = parse_query(p.query) else { break }
+            let qid = d.next_id
+            d.next_id += 1
+            let wire_id = (qid & 0xffff).to_u16()
+            let .Some(outq) = build_query(wire_id, q.name, q.qtype) else { break }
+            let up_opt: Option<std.os.Fd> = try { .Some(std.sys.dial_udp(server)?) } catch { std.sys.IoError { kind: _, path: _ } => .None }
+            let .Some(upstream) = up_opt else {
+                next_idx += 1
+                continue
+            }
+            let ufd = std.os.into_raw(move upstream)
+            let uf = std.os.from_raw(ufd)
+            std.sys.Net.set_nonblocking(uf, true) ?? ()
+            let sent = try { std.sys.Net.send(uf, outq)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+            let _ = std.os.into_raw(move uf)
+            if !sent || !register(mut poll, ufd, DNS_TOKEN_BASE | qid) {
+                std.sys.Net.close_quiet(std.os.from_raw(ufd))
+                next_idx += 1
+                continue
+            }
+            d.pending.insert(qid, PendingDns {
+                client: p.client,
+                tcp_session_id: p.tcp_session_id,
+                client_id: p.client_id,
+                upstream: ufd,
+                candidates: p.candidates.clone(),
+                server_idx: next_idx,
+                key: p.key.clone(),
+                query: p.query.clone(),
+                started_ms: now,
+            })
+            retried = true
+            break
+        }
+        if !retried {
+            let err_resp = build_error(p.query, 2)
+            if p.tcp_session_id > 0 {
+                tcp_done.push((p.tcp_session_id, err_resp))
+            } else if p.client is .Some(from) {
+                send_reply(d, from, err_resp)
             }
         }
     }
+    tcp_done
 }
 
 test "dns split selection" {

@@ -160,6 +160,20 @@ priv fn normalize_outbound_ref(raw: str) -> str {
 priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
     let kind_raw = unquote_yaml(m.get_cloned("type") ?? m.get_cloned("kind") ?? "direct")
     let port_u64 = std.num.parse_u64(unquote_yaml(m.get_cloned("port") ?? "0")) ?? 0
+    let ws_path = unquote_yaml(m.get_cloned("ws-path") ?? "/")
+    let ws_host = unquote_yaml(m.get_cloned("ws-host") ?? "")
+    if m.get_cloned("ws-opts") is .Some(raw_ws) {
+        let wsm = parse_flow_map(raw_ws)
+        if wsm.get_cloned("path") is .Some(p) {
+            ws_path = unquote_yaml(p)
+        }
+        if wsm.get_cloned("headers") is .Some(raw_hdrs) {
+            let hm = parse_flow_map(raw_hdrs)
+            if hm.get_cloned("host") is .Some(h) {
+                ws_host = unquote_yaml(h)
+            }
+        }
+    }
     OutboundCfg {
         name: unquote_yaml(m.get_cloned("name") ?? ""),
         kind: kind_raw,
@@ -169,6 +183,9 @@ priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
         pass: unquote_yaml(m.get_cloned("password") ?? m.get_cloned("pass") ?? ""),
         cipher: unquote_yaml(m.get_cloned("cipher") ?? ""),
         uuid: unquote_yaml(m.get_cloned("uuid") ?? ""),
+        network: unquote_yaml(m.get_cloned("network") ?? "tcp"),
+        ws_path: if ws_path.len() == 0 { "/" } else { ws_path },
+        ws_host: ws_host,
     }
 }
 
@@ -180,12 +197,15 @@ priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>) -> ProxyGroupCf
         for p in parse_flow_list(raw_list) { members.push(normalize_outbound_ref(p)) }
     }
     let tol = std.num.parse_u64(unquote_yaml(m.get_cloned("tolerance") ?? m.get_cloned("tolerance_ms") ?? "150")) ?? 150
+    let interval_s = std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0
     ProxyGroupCfg {
         name: unquote_yaml(m.get_cloned("name") ?? ""),
         kind: unquote_yaml(m.get_cloned("type") ?? m.get_cloned("kind") ?? "select"),
         proxies: members,
         strategy: unquote_yaml(m.get_cloned("strategy") ?? "round-robin"),
         tolerance_ms: tol,
+        url: unquote_yaml(m.get_cloned("url") ?? ""),
+        interval_s: interval_s,
     }
 }
 
@@ -304,12 +324,13 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
 
         // Indented content inside a top-level section
         if section == "proxies" {
-            if trimmed.starts_with("- ") {
+            if trimmed.starts_with("- ") && indent <= 2 {
                 if cur_item_active {
                     cfg.outbounds.push(proxy_from_map(cur_item))
                     cur_item = Map.new()
                     cur_item_active = false
                 }
+                sub_section = ""
                 let rest = trimmed[2..].trim()
                 if rest.starts_with("{") {
                     cfg.outbounds.push(proxy_from_map(parse_flow_map(rest)))
@@ -321,7 +342,19 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                 }
             } else if cur_item_active {
                 if split_kv(trimmed) is .Some(kv) {
-                    cur_item.insert(ascii_lower(kv.0), kv.1.clone())
+                    let k = ascii_lower(kv.0)
+                    if k == "ws-opts" && kv.1.len() == 0 {
+                        sub_section = "ws-opts"
+                    } else if sub_section == "ws-opts" && k == "headers" && kv.1.len() == 0 {
+                        sub_section = "ws-headers"
+                    } else if (sub_section == "ws-opts" || sub_section == "ws-headers") && k == "path" {
+                        cur_item.insert("ws-path", kv.1.clone())
+                    } else if sub_section == "ws-headers" && k == "host" {
+                        cur_item.insert("ws-host", kv.1.clone())
+                    } else {
+                        if indent <= 4 { sub_section = "" }
+                        cur_item.insert(k, kv.1.clone())
+                    }
                 }
             }
         } else if section == "proxy-groups" {
@@ -542,4 +575,29 @@ rules:
     assert cfg.rules.len() == 3 && cfg.rules[2].outbound == "Proxy"
     assert cfg.dns.port == 5354 && cfg.dns.fake_ip == true
     assert cfg.dns.servers.len() == 2 && cfg.dns.servers[0] == "223.5.5.5:53"
+}
+
+test "parse YAML vless with flow and block ws-opts" {
+    let yaml = r#"
+mixed-port: 7890
+proxies:
+  - name: vless-block
+    type: vless
+    server: 10.0.0.5
+    port: 443
+    uuid: "550e8400-e29b-41d4-a716-446655440000"
+    network: ws
+    ws-opts:
+      path: /ws-block
+      headers:
+        Host: block.example.com
+  - { name: vless-flow, type: vless, server: 10.0.0.6, port: 443, uuid: "550e8400-e29b-41d4-a716-446655440000", network: ws, ws-opts: { path: /ws-flow, headers: { Host: flow.example.com } } }
+rules:
+  - MATCH,vless-block
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    validate(cfg)?
+    assert cfg.outbounds.len() == 2
+    assert cfg.outbounds[0].network == "ws" && cfg.outbounds[0].ws_path == "/ws-block" && cfg.outbounds[0].ws_host == "block.example.com"
+    assert cfg.outbounds[1].network == "ws" && cfg.outbounds[1].ws_path == "/ws-flow" && cfg.outbounds[1].ws_host == "flow.example.com"
 }

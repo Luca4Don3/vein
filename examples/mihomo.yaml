@@ -41,15 +41,28 @@ proxies:
     password: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
   - { name: socks-us, type: socks5, server: 10.0.0.4, port: 1080 }
   - { name: vless-sg, type: vless, server: 10.0.0.5, port: 443, uuid: "550e8400-e29b-41d4-a716-446655440000" }
+  - name: vless-ws
+    type: vless
+    server: 10.0.0.6
+    port: 80
+    uuid: "550e8400-e29b-41d4-a716-446655440000"
+    network: ws
+    ws-opts:
+      path: /ws-tunnel
+      headers:
+        Host: cdn.example.com
 
 proxy-groups:
   - name: Auto
     type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
     proxies:
       - ss-hk
       - ss2022-jp
       - socks-us
       - vless-sg
+      - vless-ws
     tolerance: 100
   - name: Fallback
     type: fallback
@@ -60,7 +73,7 @@ proxy-groups:
     proxies: [ss-hk, ss2022-jp]
   - name: Proxy
     type: select
-    proxies: [Auto, Fallback, Balance, ss-hk, ss2022-jp, socks-us, vless-sg, DIRECT]
+    proxies: [Auto, Fallback, Balance, ss-hk, ss2022-jp, socks-us, vless-sg, vless-ws, DIRECT]
 
 rules:
   - DOMAIN-WILDCARD,*.local,DIRECT

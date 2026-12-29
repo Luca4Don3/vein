@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+@derive(Copy)
+pub enum LogLevel {
+    Debug
+    Info
+    Warning
+    Error
+    Silent
+}
+
+pub fn parse_log_level(s: str) -> LogLevel {
+    let low = ascii_lower(s.trim())
+    if low == "debug" {
+        .Debug
+    } else if low == "warning" || low == "warn" {
+        .Warning
+    } else if low == "error" || low == "err" {
+        .Error
+    } else if low == "silent" || low == "none" {
+        .Silent
+    } else {
+        .Info
+    }
+}
+
+pub fn LogLevel.name(l: LogLevel) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Warning => "warning",
+        .Error => "error",
+        .Silent => "silent",
+    }
+}
+
+pub fn LogLevel.rank(l: LogLevel) -> u8 {
+    match l {
+        .Debug => 0u8,
+        .Info => 1u8,
+        .Warning => 2u8,
+        .Error => 3u8,
+        .Silent => 4u8,
+    }
+}
+
+pub struct LogEntry {
+    pub seq: u64
+    pub level: LogLevel
+    pub payload: str
+}
+
+/// Bounded in-memory ring logger backing stderr output and Mihomo `GET /logs` (REST & WS).
+pub struct RingLogger {
+    pub entries: Vec<LogEntry>
+    pub cap: u64
+    pub next_seq: u64
+    pub min_level: LogLevel
+}
+
+pub fn RingLogger.new(cap: u64, level_str: str) -> RingLogger {
+    let max_cap = if cap == 0 { 64 } else { cap }
+    RingLogger {
+        entries: [],
+        cap: max_cap,
+        next_seq: 1,
+        min_level: parse_log_level(level_str),
+    }
+}
+
+pub fn RingLogger.set_level(mut lg: RingLogger, level_str: str) {
+    lg.min_level = parse_log_level(level_str)
+}
+
+pub fn RingLogger.record(mut lg: RingLogger, level: LogLevel, msg: str) {
+    if level is .Silent { return }
+    let seq = lg.next_seq
+    lg.next_seq += 1
+    if lg.entries.len() >= lg.cap {
+        let kept: Vec<LogEntry> = []
+        for i in 1..lg.entries.len() {
+            kept.push(LogEntry {
+                seq: lg.entries[i].seq,
+                level: lg.entries[i].level,
+                payload: lg.entries[i].payload.clone(),
+            })
+        }
+        lg.entries = kept
+    }
+    lg.entries.push(LogEntry { seq: seq, level: level, payload: msg.clone() })
+}
+
+pub fn RingLogger.log(mut lg: RingLogger, level: LogLevel, msg: str) needs { std.sys.Stdio } {
+    lg.record(level, msg)
+    if level.rank() >= lg.min_level.rank() {
+        std.sys.Stdio.eprintln("[${level.name()}] $msg")
+    }
+}
+
+test "ring logger enforces capacity and level ranking" {
+    let lg = RingLogger.new(3, "info")
+    assert lg.min_level is .Info
+    assert LogLevel.Debug.rank() < LogLevel.Info.rank()
+    assert LogLevel.Warning.rank() < LogLevel.Error.rank()
+    lg.record(.Debug, "d1")
+    lg.record(.Info, "i1")
+    lg.record(.Warning, "w1")
+    lg.record(.Error, "e1")
+    assert lg.entries.len() == 3
+    assert lg.entries[0].seq == 2 && lg.entries[0].payload == "i1"
+    assert lg.entries[2].seq == 4 && lg.entries[2].payload == "e1"
+    lg.set_level("error")
+    assert lg.min_level is .Error
+}

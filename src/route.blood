@@ -34,6 +34,9 @@ pub struct Outbound {
     pub pass: str
     pub cipher: str
     pub uuid: str
+    pub network: str
+    pub ws_path: str
+    pub ws_host: str
 }
 
 /// A normalized proxy destination.
@@ -97,13 +100,16 @@ pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
             pass: c.pass.clone(),
             cipher: ascii_lower(c.cipher.trim()),
             uuid: c.uuid.trim().clone(),
+            network: if ascii_lower(c.network.trim()) == "ws" { "ws" } else { "tcp" },
+            ws_path: if c.ws_path.trim().len() == 0 { "/" } else { c.ws_path.trim().clone() },
+            ws_host: c.ws_host.trim().clone(),
         })
     }
     if !has_name(outs, "direct") {
-        outs.push(Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" })
+        outs.push(Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "", network: "tcp", ws_path: "/", ws_host: "" })
     }
     if !has_name(outs, "reject") {
-        outs.push(Outbound { name: "reject", kind: .Reject, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" })
+        outs.push(Outbound { name: "reject", kind: .Reject, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "", network: "tcp", ws_path: "/", ws_host: "" })
     }
     outs
 }

@@ -321,6 +321,38 @@ check_ws("/traffic", "up")
 check_ws("/connections", "connections")
 PY
 
+echo "smoke: TCP DNS (RFC 1035) hosts A/AAAA and Fake-IP"
+python3 - "$DNS_PORT" <<'PY'
+import socket, struct, sys
+
+dns_port = int(sys.argv[1])
+
+def make_query(qid, name, qtype):
+    labels = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+    return struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + labels + struct.pack(">HH", qtype, 1)
+
+def tcp_query(name, qtype):
+    q = make_query(0x4242, name, qtype)
+    s = socket.create_connection(("127.0.0.1", dns_port), timeout=3)
+    s.sendall(struct.pack(">H", len(q)) + q)
+    hdr = b""
+    while len(hdr) < 2:
+        hdr += s.recv(2 - len(hdr))
+    rlen = struct.unpack(">H", hdr)[0]
+    resp = b""
+    while len(resp) < rlen:
+        resp += s.recv(rlen - len(resp))
+    s.close()
+    return resp
+
+ra = tcp_query("example.com", 1)
+assert ra[:2] == b"\x42\x42" and ra[-4:] == socket.inet_aton("203.0.113.7"), f"bad TCP A: {ra!r}"
+raaaa = tcp_query("v6.lan", 28)
+assert raaaa[:2] == b"\x42\x42" and raaaa[-16:] == socket.inet_pton(socket.AF_INET6, "2001:db8::1"), f"bad TCP AAAA: {raaaa!r}"
+rfake = tcp_query("tcpfake.test", 1)
+assert rfake[:2] == b"\x42\x42" and rfake[-4:-2] == b"\xc6\x12", f"bad TCP Fake-IP: {rfake!r}"
+PY
+
 echo "smoke: live hot-reload via PUT /configs"
 cat > "$TMP/reload.json" <<EOF
 {
@@ -491,5 +523,288 @@ finally:
     except Exception:
         proc.kill()
 PY
+
+echo "smoke: REST & WebSocket /logs streaming"
+curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/logs" | grep -q '"logs":\[' || fail "/logs REST failed"
+python3 - "$API_PORT" "$API_SECRET" "$PROXY_PORT" "$HTTP_PORT" <<'PY'
+import base64, json, os, socket, struct, sys
+
+api_port = int(sys.argv[1])
+token = sys.argv[2]
+proxy_port = int(sys.argv[3])
+http_port = int(sys.argv[4])
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise RuntimeError("EOF")
+        buf += c
+    return buf
+
+ws = socket.create_connection(("127.0.0.1", api_port), timeout=3)
+key = base64.b64encode(os.urandom(16)).decode()
+ws.sendall((
+    f"GET /logs?level=info&token={token} HTTP/1.1\r\n"
+    f"Host: 127.0.0.1:{api_port}\r\n"
+    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+).encode())
+resp = b""
+while b"\r\n\r\n" not in resp:
+    resp += ws.recv(1024)
+assert resp.startswith(b"HTTP/1.1 101"), f"bad /logs ws upgrade: {resp!r}"
+
+# Trigger a TCP request through vein to emit a routing log line
+c = socket.create_connection(("127.0.0.1", proxy_port), timeout=3)
+c.sendall(f"GET http://127.0.0.1:{http_port}/index.html HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n".encode())
+c.recv(1024)
+c.close()
+
+# Read WS text frame containing the routing log
+hdr = recv_exact(ws, 2)
+length = hdr[1] & 0x7f
+if length == 126:
+    length = struct.unpack(">H", recv_exact(ws, 2))[0]
+payload = recv_exact(ws, length).decode()
+obj = json.loads(payload)
+assert obj["type"] == "info" and "[TCP]" in obj["payload"], f"unexpected log frame: {obj}"
+ws.close()
+PY
+
+echo "smoke: VLESS-over-WebSocket (network: ws, ws-opts) + end-to-end HTTP delay probe"
+WS_VLESS_PORT=$((PROXY_PORT + 30))
+WS_PROXY_PORT=$((PROXY_PORT + 31))
+WS_API_PORT=$((API_PORT + 32))
+python3 - "$WS_VLESS_PORT" "$WS_PROXY_PORT" "$WS_API_PORT" "$HTTP_PORT" "$TMP" "$ROOT/vein" <<'PY'
+import base64, hashlib, os, socket, struct, subprocess, sys, threading, time, uuid, urllib.request
+
+ws_port = int(sys.argv[1])
+proxy_port = int(sys.argv[2])
+api_port = int(sys.argv[3])
+http_port = int(sys.argv[4])
+tmp = sys.argv[5]
+vein_bin = sys.argv[6]
+GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+test_uuid = "550e8400-e29b-41d4-a716-446655440000"
+uuid_bytes = uuid.UUID(test_uuid).bytes
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise RuntimeError("EOF")
+        buf += c
+    return buf
+
+def recv_ws_frame(sock):
+    hdr = recv_exact(sock, 2)
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7f
+    if length == 126:
+        length = struct.unpack(">H", recv_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", recv_exact(sock, 8))[0]
+    mask = recv_exact(sock, 4) if masked else b""
+    data = recv_exact(sock, length)
+    if masked:
+        data = bytes(data[i] ^ mask[i & 3] for i in range(length))
+    return hdr[0] & 0x0f, data
+
+def send_ws_binary(sock, payload):
+    n = len(payload)
+    if n < 126:
+        hdr = bytes([0x82, n])
+    else:
+        hdr = bytes([0x82, 126]) + struct.pack(">H", n)
+    sock.sendall(hdr + payload)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", ws_port))
+srv.listen(8)
+srv.settimeout(5)
+handled = {"count": 0}
+errors = []
+
+def serve():
+    try:
+        while handled["count"] < 2:
+            conn, _ = srv.accept()
+            conn.settimeout(5)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                head += chunk
+            if not head:
+                # Skip TCP connect probe
+                conn.close()
+                continue
+            head_str = head.decode()
+            assert head_str.startswith("GET /ws-tunnel HTTP/1.1\r\n"), f"bad ws path: {head_str}"
+            assert "Host: ws.vless.test" in head_str, f"bad ws host: {head_str}"
+            ws_key = ""
+            for line in head_str.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    ws_key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1(ws_key.encode() + GUID).digest()).decode()
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+            )
+            op, data = recv_ws_frame(conn)
+            assert op == 2 and data[0] == 0 and data[1:17] == uuid_bytes, f"bad vless ws frame: op={op}"
+            # Send VLESS v0 response header + HTTP 200 OK inside WS binary frame
+            send_ws_binary(conn, b"\x00\x00HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nwsvlessok")
+            try:
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(0.3)
+                while conn.recv(4096):
+                    pass
+            except Exception:
+                pass
+            conn.close()
+            handled["count"] += 1
+    except Exception as e:
+        errors.append(str(e))
+    finally:
+        srv.close()
+
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+
+cfg_path = os.path.join(tmp, "vless-ws.yaml")
+with open(cfg_path, "w") as f:
+    f.write(f"""mixed-port: {proxy_port}
+mode: rule
+external-controller: 127.0.0.1:{api_port}
+secret: ws-secret
+proxies:
+  - name: vless-ws
+    type: vless
+    server: 127.0.0.1
+    port: {ws_port}
+    uuid: "{test_uuid}"
+    network: ws
+    ws-opts:
+      path: /ws-tunnel
+      headers:
+        Host: ws.vless.test
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [vless-ws, DIRECT]
+rules:
+  - MATCH,Proxy
+""")
+
+proc = subprocess.Popen([vein_bin, cfg_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    ready = False
+    for _ in range(40):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/proxies",
+                headers={"Authorization": "Bearer ws-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=1) as r:
+                if '"vless-ws"' in r.read().decode():
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.1)
+    assert ready, "vless-ws instance did not become ready"
+
+    # 1. Data-plane relay through VLESS-over-WebSocket
+    c = socket.create_connection(("127.0.0.1", proxy_port), timeout=5)
+    c.sendall(b"GET http://ws.target.test:8080/ HTTP/1.1\r\nHost: ws.target.test:8080\r\nConnection: close\r\n\r\n")
+    out = b""
+    while True:
+        chunk = c.recv(1024)
+        if not chunk:
+            break
+        out += chunk
+    c.close()
+    assert b"wsvlessok" in out, f"unexpected vless-ws response: {out!r}"
+
+    # 2. End-to-end HTTP url-test delay probe through VLESS-over-WebSocket
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{api_port}/proxies/vless-ws/delay?url=http://127.0.0.1:{http_port}/index.html&timeout=3000",
+        headers={"Authorization": "Bearer ws-secret"},
+    )
+    with urllib.request.urlopen(req, timeout=4) as r:
+        body = r.read().decode()
+        assert '"delay":' in body, f"unexpected delay response: {body}"
+
+    # Verify history array populated in /proxies
+    req2 = urllib.request.Request(
+        f"http://127.0.0.1:{api_port}/proxies/vless-ws",
+        headers={"Authorization": "Bearer ws-secret"},
+    )
+    with urllib.request.urlopen(req2, timeout=2) as r:
+        pinfo = r.read().decode()
+        assert '"time":' in pinfo and '"delay":' in pinfo, f"missing rich history: {pinfo}"
+
+    t.join(timeout=3)
+    assert not errors, f"vless-ws mock errors: {errors}"
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        proc.kill()
+PY
+
+echo "smoke: POSIX signals (SIGHUP reload + SIGTERM graceful exit)"
+SIG_PROXY_PORT=$((PROXY_PORT + 40))
+SIG_API_PORT=$((API_PORT + 41))
+cat > "$TMP/sig.json" <<EOF
+{
+  "mode": "rule",
+  "api": "127.0.0.1:$SIG_API_PORT",
+  "api_secret": "sig-secret",
+  "inbounds": [
+    { "name": "sig", "kind": "mixed", "listen": "127.0.0.1", "port": $SIG_PROXY_PORT }
+  ],
+  "rules": [
+    { "kind": "match", "value": "", "outbound": "direct" }
+  ]
+}
+EOF
+"$ROOT/vein" "$TMP/sig.json" >"$TMP/sig.log" 2>&1 &
+SIG_PID=$!
+sig_ready=0
+i=0
+while [ "$i" -lt 40 ]; do
+    if curl -fsS --max-time 1 -H "Authorization: Bearer sig-secret" "http://127.0.0.1:$SIG_API_PORT/configs" 2>/dev/null | grep -q '"mode":"rule"'; then
+        sig_ready=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+[ "$sig_ready" -eq 1 ] || fail "signal test instance did not become ready"
+
+# Rewrite config with mode=direct and send SIGHUP
+sed -i 's/"mode": "rule"/"mode": "direct"/' "$TMP/sig.json"
+kill -HUP "$SIG_PID"
+reloaded=0
+i=0
+while [ "$i" -lt 30 ]; do
+    if curl -fsS --max-time 1 -H "Authorization: Bearer sig-secret" "http://127.0.0.1:$SIG_API_PORT/configs" 2>/dev/null | grep -q '"mode":"direct"'; then
+        reloaded=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+[ "$reloaded" -eq 1 ] || { kill "$SIG_PID" 2>/dev/null || true; fail "SIGHUP did not reload config"; }
+
+# Send SIGTERM and assert clean exit status 0
+kill -TERM "$SIG_PID"
+wait "$SIG_PID" || fail "SIGTERM did not exit cleanly with status 0"
 
 echo "smoke: ok"

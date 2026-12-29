@@ -33,10 +33,40 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
         if s.close_after_flush && s.to_client.len() == 0 { return false }
     }
     if readable && !s.client_eof {
-        if s.phase is .Closing | .ApiWrite {
+        if s.phase is .Closing | .ApiWrite | .DnsTcpWrite {
             return s.to_client.len() > 0
-        } else if s.phase is .ApiWait {
+        } else if s.phase is .ApiWait | .DnsTcpWait {
             return true
+        } else if s.phase is .DnsTcpRead {
+            let room = handshake_read(s.inbuf.len())
+            if room > 0 {
+                match recv_into(s.client, mut s.inbuf, room) {
+                    .Ended => { s.client_eof = true },
+                    .Failed => return false,
+                    _ => (),
+                }
+            }
+            if s.inbuf.len() >= 2 {
+                let msg_len = std.bytes.load_u16_be(s.inbuf.view_of(), 0).to_u64()
+                if msg_len == 0 { return false }
+                if s.inbuf.len() >= 2 + msg_len {
+                    let query: Vec<u8> = []
+                    query.push_bytes(s.inbuf.view_of()[2..(2 + msg_len)])
+                    s.inbuf.consume(2 + msg_len)
+                    if handle_tcp_dns_query(mut srv.dns, mut poll, s.id, query) is .Some(resp) {
+                        s.to_client.push_u16_be(resp.len().to_u16())
+                        s.to_client.push_bytes(resp)
+                        s.phase = .DnsTcpWrite
+                        s.close_after_flush = true
+                        if !flush_client(mut s) { return false }
+                        return s.to_client.len() > 0
+                    }
+                    s.phase = .DnsTcpWait
+                    return true
+                }
+            }
+            if s.client_eof { return false }
+            return s.inbuf.len() < HANDSHAKE_MAX
         } else if s.phase is .ApiWs {
             let room = handshake_read(s.inbuf.len())
             if room > 0 {
@@ -76,7 +106,24 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
                     let ok = true
                     match recv_into(s.client, mut plain, RELAY_READ) {
                         .Moved(_) => {
-                            if !s.ss.encrypt(plain.view_of(), mut s.to_up) { ok = false }
+                            if s.has_ws {
+                                let enc = std.bytes.Bytes.with_capacity(plain.len() + 64)
+                                if !s.ss.encrypt(plain.view_of(), mut enc) { ok = false } else if !ws_encode_client_binary_rand(enc.view_of(), mut s.to_up) { ok = false }
+                            } else if !s.ss.encrypt(plain.view_of(), mut s.to_up) {
+                                ok = false
+                            }
+                        },
+                        .Ended => { s.client_eof = true },
+                        .Failed => { ok = false },
+                        _ => (),
+                    }
+                    if !ok { return false }
+                } else if s.has_ws {
+                    let plain = std.bytes.Bytes.with_capacity(RELAY_READ)
+                    let ok = true
+                    match recv_into(s.client, mut plain, RELAY_READ) {
+                        .Moved(_) => {
+                            if !ws_encode_client_binary_rand(plain.view_of(), mut s.to_up) { ok = false }
                         },
                         .Ended => { s.client_eof = true },
                         .Failed => { ok = false },
@@ -95,7 +142,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
             }
             if !flush_up(mut s, mut srv.stats) { return false }
             if s.client_eof && s.to_up.len() == 0 { shutdown_write_raw(s.upstream) }
-        } else if s.phase is .Connecting | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+        } else if s.phase is .Connecting | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
             if s.pending.len() < srv.buffer {
                 match recv_into(s.client, mut s.pending, RELAY_READ) {
                     .Ended => s.client_eof = true,
@@ -157,7 +204,45 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
     if (readable || drain) && !s.upstream_eof {
         if s.phase is .Relay {
             if s.to_client.len() < srv.buffer {
-                if s.has_ss {
+                if s.has_ws {
+                    let before = s.to_client.len()
+                    let ended = false
+                    let failed = false
+                    match recv_into(s.upstream, mut s.ws_raw_in, 16384) {
+                        .Ended => { ended = true },
+                        .Failed => { failed = true },
+                        _ => (),
+                    }
+                    if failed { return false }
+                    let decoded = std.bytes.Bytes.with_capacity(s.ws_raw_in.len())
+                    let pong = std.bytes.Bytes.new()
+                    let step = ws_decode_server_stream(mut s.ws_raw_in, mut decoded, mut pong)
+                    if pong.len() > 0 {
+                        s.to_up.push_bytes(pong.view_of())
+                        let _ = flush_up(mut s, mut srv.stats)
+                    }
+                    if step is .Invalid { return false }
+                    if decoded.len() > 0 {
+                        if s.has_ss {
+                            s.ss.raw_in.push_bytes(decoded.view_of())
+                            if !s.ss.decrypt(mut s.to_client) { return false }
+                        } else if s.has_vless && !s.vless_rx.head_done {
+                            if !s.vless_rx.feed(decoded.view_of(), mut s.to_client) { return false }
+                        } else {
+                            s.to_client.push_bytes(decoded.view_of())
+                        }
+                    }
+                    if ended || step is .Closed {
+                        if s.has_ss && s.ss.raw_in.len() > 0 {
+                            if !s.ss.decrypt(mut s.to_client) { return false }
+                        }
+                        s.upstream_eof = true
+                        s.close_after_flush = true
+                    }
+                    let got = if s.to_client.len() >= before { s.to_client.len() - before } else { 0 }
+                    srv.stats.down_bytes += got
+                    s.down_bytes += got
+                } else if s.has_ss {
                     let before = s.to_client.len()
                     let ok = true
                     match recv_into(s.upstream, mut s.ss.raw_in, 16384) {
@@ -213,10 +298,25 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
                 }
             }
         } else {
-            match recv_into(s.upstream, mut s.hs_in, HANDSHAKE_READ) {
-                .Ended => return fail_upstream(mut poll, mut s, 502),
-                .Failed => return false,
-                _ => (),
+            if s.has_ws {
+                match recv_into(s.upstream, mut s.ws_raw_in, HANDSHAKE_READ) {
+                    .Ended => return fail_upstream(mut poll, mut s, 502),
+                    .Failed => return false,
+                    _ => (),
+                }
+                let pong = std.bytes.Bytes.new()
+                let step = ws_decode_server_stream(mut s.ws_raw_in, mut s.hs_in, mut pong)
+                if pong.len() > 0 {
+                    s.to_up.push_bytes(pong.view_of())
+                    let _ = flush_up(mut s, mut srv.stats)
+                }
+                if step is .Closed | .Invalid { return fail_upstream(mut poll, mut s, 502) }
+            } else {
+                match recv_into(s.upstream, mut s.hs_in, HANDSHAKE_READ) {
+                    .Ended => return fail_upstream(mut poll, mut s, 502),
+                    .Failed => return false,
+                    _ => (),
+                }
             }
             if !drive_upstream_handshake(mut srv, mut poll, mut s) { return false }
             if !flush_client(mut s) { return false }

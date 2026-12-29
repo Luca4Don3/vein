@@ -3,10 +3,36 @@ namespace vein
 
 pub const TOKEN_PROBE: u64 = 1 << 58
 
+@derive(Copy)
+pub enum ProbePhase {
+    TcpConnect
+    WsHandshake
+    SocksHello
+    SocksAuth
+    SocksReq
+    HttpConnect
+    HttpRead
+}
+
 pub struct ActiveProbe {
     pub id: u64
     pub fd: i32
+    pub ob: Outbound
     pub proxy_name: str
+    pub phase: ProbePhase
+    pub is_http: bool
+    pub target_host: str
+    pub target_port: u16
+    pub target_path: str
+    pub has_ws: bool
+    pub ws_key: str
+    pub ws_raw_in: std.bytes.Bytes
+    pub has_ss: bool
+    pub ss: SsStream
+    pub has_vless: bool
+    pub vless_rx: VlessRx
+    pub to_up: std.bytes.Bytes
+    pub rx_buf: std.bytes.Bytes
     pub started_ms: u64
     pub deadline_ms: u64
     pub api_session_id: u64
@@ -28,6 +54,20 @@ pub fn ProbeManager.new(interval_ms: u64) -> ProbeManager {
     }
 }
 
+/// Parse `http://host[:port][/path]` for end-to-end delay probing.
+pub fn parse_probe_http_url(url: str) -> Option<(str, u16, str)> {
+    let s = url.trim()
+    if !starts_with_ignore_ascii(s, "http://") {
+        return .None
+    }
+    let rest = s[7..]
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0..slash].clone()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    let .Some(pair) = split_authority(authority, 80) else { return .None }
+    .Some((pair.0, pair.1, path))
+}
+
 priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_id: u64, status: u16, reason: str, body: str) needs { std.sys.Poll, std.sys.Net } {
     if api_session_id == 0 { return }
     let held = srv.sessions.remove(api_session_id)
@@ -43,20 +83,129 @@ priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_
     }
 }
 
-/// Start a non-blocking TCP connect latency probe for a concrete outbound.
-/// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
-pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns } {
-    let now = now_ms()
-    if ob.kind is .Direct {
-        srv.pm.record_success(ob.name, 1, now)
-        finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
-        return false
+priv fn probe_fail(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, status: u16, reason: str, msg: str, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    unwatch(mut poll, p.fd)
+    close_raw(p.fd)
+    srv.pm.record_failure(p.proxy_name, now)
+    finish_api_probe(mut srv, mut poll, p.api_session_id, status, reason, "{\"message\":\"$msg\"}")
+}
+
+priv fn probe_succeed(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    unwatch(mut poll, p.fd)
+    close_raw(p.fd)
+    let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
+    let delay = if elapsed == 0 { 1 } else { elapsed }
+    srv.pm.record_success(p.proxy_name, delay, now)
+    finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", "{\"delay\":$delay}")
+}
+
+priv fn probe_send_bytes(mut p: ActiveProbe, data: [u8]) -> bool needs { std.sys.Random } {
+    if data.len() == 0 { return true }
+    if p.has_ws {
+        ws_encode_client_binary_rand(data, mut p.to_up)
+    } else {
+        p.to_up.push_bytes(data)
+        true
     }
+}
+
+priv fn probe_http_get_bytes(host: str, port: u16, path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160 + host.len() + path.len())
+    out.push_str("GET ")
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host)
+    if port != 80 {
+        out.push_byte(':')
+        out.push_u64(port.to_u64())
+    }
+    out.push_str("\r\nUser-Agent: vein/0.3\r\nConnection: close\r\n\r\n")
+    out.into_vec()
+}
+
+priv fn probe_begin_proto(mut p: ActiveProbe, now_unix: u64) -> bool needs { std.sys.Random } {
+    if p.ob.network == "ws" && !p.has_ws {
+        let kb: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => .None }
+        let .Some(raw_k) = kb else { return false }
+        let key = std.enc.base64_str(raw_k, .Standard)
+        let host_hdr = if p.ob.ws_host.len() > 0 { p.ob.ws_host.clone() } else { "${p.ob.server}:${p.ob.port}" }
+        p.ws_key = key.clone()
+        p.phase = .WsHandshake
+        p.to_up.push_bytes(ws_client_handshake_req(host_hdr, p.ob.ws_path, key))
+        return true
+    }
+    let get_req = probe_http_get_bytes(p.target_host, p.target_port, p.target_path)
+    match p.ob.kind {
+        .Direct => {
+            p.phase = .HttpRead
+            probe_send_bytes(mut p, get_req)
+        },
+        .Socks5 => {
+            p.phase = .SocksHello
+            probe_send_bytes(mut p, client_greeting(p.ob.user.len() > 0))
+        },
+        .Http => {
+            p.phase = .HttpConnect
+            probe_send_bytes(mut p, upstream_connect(p.target_host, p.target_port, p.ob.user, p.ob.pass))
+        },
+        .Shadowsocks => {
+            let .Some(cipher) = parse_ss_cipher(p.ob.cipher) else { return false }
+            let .Some(ss) = SsStream.create(cipher, p.ob.pass) else { return false }
+            let framed = std.bytes.Bytes.with_capacity(get_req.len() + 128)
+            if !ss.encrypt_initial(p.target_host, p.target_port, get_req, now_unix, mut framed) { return false }
+            p.ss = ss
+            p.has_ss = true
+            p.phase = .HttpRead
+            probe_send_bytes(mut p, framed.view_of())
+        },
+        .Vless => {
+            let .Some(uuid) = parse_vless_uuid(p.ob.uuid) else { return false }
+            let framed = std.bytes.Bytes.with_capacity(get_req.len() + 300)
+            if !vless_encode_request(uuid, p.target_host, p.target_port, get_req, mut framed) { return false }
+            p.has_vless = true
+            p.vless_rx = VlessRx.new()
+            p.phase = .HttpRead
+            probe_send_bytes(mut p, framed.view_of())
+        },
+        .Reject => false,
+    }
+}
+
+priv fn probe_sync_interest(mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll } {
+    let want_w = (p.phase is .TcpConnect) || p.to_up.len() > 0
+    let want_r = !(p.phase is .TcpConnect)
+    let empty = std.sys.Interest.empty()
+    let with_r = if want_r { empty.union(std.sys.Interest.of(.Readable)) } else { empty }
+    let interest = if want_w { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
+    let _ = rewatch(mut poll, p.fd, TOKEN_PROBE | p.id, interest)
+}
+
+/// Start a non-blocking TCP or end-to-end HTTP delay probe for a concrete outbound.
+/// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
+pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    let now = now_ms()
     if ob.kind is .Reject {
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
         return false
     }
-    let .Some(addr) = resolve_addr(ob.server, ob.port, mut srv.resolve_cache) else {
+    let parsed_url: Option<(str, u16, str)> = if url.trim().len() > 0 { parse_probe_http_url(url) } else { .None }
+    let is_http = parsed_url is .Some(_)
+    if ob.kind is .Direct && !is_http {
+        srv.pm.record_success(ob.name, 1, now)
+        finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
+        return false
+    }
+    let target_host = ""
+    let target_port: u16 = 80
+    let target_path = "/"
+    if parsed_url is .Some(u) {
+        target_host = u.0
+        target_port = u.1
+        target_path = u.2
+    }
+    let dial_host = if ob.kind is .Direct { target_host.clone() } else { ob.server.clone() }
+    let dial_port = if ob.kind is .Direct { target_port } else { ob.port }
+    let .Some(addr) = resolve_addr(dial_host, dial_port, mut srv.resolve_cache) else {
         srv.pm.record_failure(ob.name, now)
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"resolve failed\"}")
         return false
@@ -66,12 +215,72 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, time
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
         return false
     } }
+    let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
     match conn {
         .Connected(fd) => {
-            std.sys.Net.close_quiet(move fd)
-            srv.pm.record_success(ob.name, 1, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
-            false
+            if !is_http {
+                std.sys.Net.close_quiet(move fd)
+                srv.pm.record_success(ob.name, 1, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
+                return false
+            }
+            let raw = std.os.into_raw(move fd)
+            if !set_nonblocking_raw(raw) {
+                close_raw(raw)
+                srv.pm.record_failure(ob.name, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"nonblock failed\"}")
+                return false
+            }
+            let pid = srv.probes.next_id
+            srv.probes.next_id += 1
+            let p = ActiveProbe {
+                id: pid,
+                fd: raw,
+                ob: ob.clone(),
+                proxy_name: ob.name.clone(),
+                phase: .TcpConnect,
+                is_http: true,
+                target_host: target_host,
+                target_port: target_port,
+                target_path: target_path,
+                has_ws: false,
+                ws_key: "",
+                ws_raw_in: std.bytes.Bytes.new(),
+                has_ss: false,
+                ss: SsStream.empty(),
+                has_vless: false,
+                vless_rx: VlessRx.new(),
+                to_up: std.bytes.Bytes.new(),
+                rx_buf: std.bytes.Bytes.new(),
+                started_ms: now,
+                deadline_ms: now + lim,
+                api_session_id: api_session_id,
+            }
+            if !probe_begin_proto(mut p, unix_secs()) {
+                close_raw(raw)
+                srv.pm.record_failure(ob.name, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe init failed\"}")
+                return false
+            }
+            if flush(mut p.to_up, raw) is .Failed {
+                close_raw(raw)
+                srv.pm.record_failure(ob.name, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe send failed\"}")
+                return false
+            }
+            let init_int = if p.to_up.len() > 0 {
+                std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable))
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            if !watch(mut poll, raw, TOKEN_PROBE | pid, init_int) {
+                close_raw(raw)
+                srv.pm.record_failure(ob.name, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"poll register failed\"}")
+                return false
+            }
+            srv.probes.active.insert(pid, p)
+            true
         },
         .InProgress(fd) => {
             let raw = std.os.into_raw(move fd)
@@ -83,11 +292,25 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, time
                 finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"poll register failed\"}")
                 return false
             }
-            let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
             srv.probes.active.insert(pid, ActiveProbe {
                 id: pid,
                 fd: raw,
+                ob: ob.clone(),
                 proxy_name: ob.name.clone(),
+                phase: .TcpConnect,
+                is_http: is_http,
+                target_host: target_host,
+                target_port: target_port,
+                target_path: target_path,
+                has_ws: false,
+                ws_key: "",
+                ws_raw_in: std.bytes.Bytes.new(),
+                has_ss: false,
+                ss: SsStream.empty(),
+                has_vless: false,
+                vless_rx: VlessRx.new(),
+                to_up: std.bytes.Bytes.new(),
+                rx_buf: std.bytes.Bytes.new(),
                 started_ms: now,
                 deadline_ms: now + lim,
                 api_session_id: api_session_id,
@@ -97,33 +320,263 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, time
     }
 }
 
-/// Handle a writable/error event on an active probe socket.
-pub fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+/// Handle a readable/writable/error event on an active probe socket.
+priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let held = srv.probes.active.remove(pid)
-    let .Some(p) = held else { return }
-    unwatch(mut poll, p.fd)
+    let .Some(ap) = held else { return }
+    let p = ap
     let now = now_ms()
-    let ready = if dead { false } else {
+    if dead && !writable && !readable {
+        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "connect failed", now)
+        return
+    }
+    if p.phase is .TcpConnect {
         let f = std.os.from_raw(p.fd)
         let ok = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { .. } => false }
         let _ = std.os.into_raw(move f)
-        ok
+        if !ok {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "connect failed", now)
+            return
+        }
+        if !p.is_http {
+            probe_succeed(mut srv, mut poll, p, now)
+            return
+        }
+        if !probe_begin_proto(mut p, unix_secs()) {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "probe init failed", now)
+            return
+        }
+        if flush(mut p.to_up, p.fd) is .Failed {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "send failed", now)
+            return
+        }
+        probe_sync_interest(mut poll, p)
+        srv.probes.active.insert(pid, p)
+        return
     }
-    close_raw(p.fd)
-    if ready {
-        let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
-        let delay = if elapsed == 0 { 1 } else { elapsed }
-        srv.pm.record_success(p.proxy_name, delay, now)
-        let body = "{\"delay\":$delay}"
-        finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", body)
-    } else {
-        srv.pm.record_failure(p.proxy_name, now)
-        finish_api_probe(mut srv, mut poll, p.api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
+    if writable && p.to_up.len() > 0 {
+        if flush(mut p.to_up, p.fd) is .Failed {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "send failed", now)
+            return
+        }
     }
+    if readable || dead {
+        let ended = false
+        let failed = false
+        if p.has_ws {
+            match recv_into(p.fd, mut p.ws_raw_in, 4096) {
+                .Ended => { ended = true },
+                .Failed => { failed = true },
+                _ => (),
+            }
+            if failed {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "recv failed", now)
+                return
+            }
+            let decoded = std.bytes.Bytes.new()
+            let pong = std.bytes.Bytes.new()
+            let st = ws_decode_server_stream(mut p.ws_raw_in, mut decoded, mut pong)
+            if pong.len() > 0 {
+                p.to_up.push_bytes(pong.view_of())
+                let _ = flush(mut p.to_up, p.fd)
+            }
+            if st is .Invalid {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "ws error", now)
+                return
+            }
+            if decoded.len() > 0 {
+                if p.phase is .HttpRead {
+                    if p.has_ss {
+                        p.ss.raw_in.push_bytes(decoded.view_of())
+                        if !p.ss.decrypt(mut p.rx_buf) {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "decrypt failed", now)
+                            return
+                        }
+                    } else if p.has_vless && !p.vless_rx.head_done {
+                        if !p.vless_rx.feed(decoded.view_of(), mut p.rx_buf) {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "vless error", now)
+                            return
+                        }
+                    } else {
+                        p.rx_buf.push_bytes(decoded.view_of())
+                    }
+                } else {
+                    p.rx_buf.push_bytes(decoded.view_of())
+                }
+            }
+            if st is .Closed { ended = true }
+        } else if p.phase is .HttpRead && p.has_ss {
+            match recv_into(p.fd, mut p.ss.raw_in, 4096) {
+                .Ended => { ended = true },
+                .Failed => { failed = true },
+                _ => (),
+            }
+            if failed || !p.ss.decrypt(mut p.rx_buf) {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "ss error", now)
+                return
+            }
+        } else if p.phase is .HttpRead && p.has_vless && !p.vless_rx.head_done {
+            let tmp = std.bytes.Bytes.with_capacity(4096)
+            match recv_into(p.fd, mut tmp, 4096) {
+                .Moved(_) => {
+                    if !p.vless_rx.feed(tmp.view_of(), mut p.rx_buf) {
+                        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "vless error", now)
+                        return
+                    }
+                },
+                .Ended => { ended = true },
+                .Failed => { failed = true },
+                _ => (),
+            }
+            if failed {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "recv failed", now)
+                return
+            }
+        } else {
+            match recv_into(p.fd, mut p.rx_buf, 4096) {
+                .Ended => { ended = true },
+                .Failed => { failed = true },
+                _ => (),
+            }
+            if failed {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "recv failed", now)
+                return
+            }
+        }
+
+        // Advance protocol state machine
+        loop {
+            match p.phase {
+                .WsHandshake => {
+                    match ws_verify_server_handshake(p.rx_buf.view_of(), p.ws_key) {
+                        .NeedMore => break,
+                        .Bad => {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "ws handshake failed", now)
+                            return
+                        },
+                        .Ok(rep) => {
+                            p.rx_buf.consume(rep.consumed)
+                            if p.rx_buf.len() > 0 {
+                                p.ws_raw_in.push_bytes(p.rx_buf.view_of())
+                                p.rx_buf.clear()
+                            }
+                            p.has_ws = true
+                            if !probe_begin_proto(mut p, unix_secs()) {
+                                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "inner proto init failed", now)
+                                return
+                            }
+                            if flush(mut p.to_up, p.fd) is .Failed {
+                                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "send failed", now)
+                                return
+                            }
+                            break
+                        },
+                    }
+                },
+                .SocksHello => {
+                    if p.rx_buf.len() < 2 { break }
+                    let .Some(m) = parse_method(p.rx_buf.view_of()) else {
+                        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "bad socks method", now)
+                        return
+                    }
+                    p.rx_buf.consume(2)
+                    if m == 0 {
+                        let _ = probe_send_bytes(mut p, client_request(p.target_host, p.target_port))
+                        p.phase = .SocksReq
+                    } else if m == 2 {
+                        let _ = probe_send_bytes(mut p, client_auth(p.ob.user, p.ob.pass))
+                        p.phase = .SocksAuth
+                    } else {
+                        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "socks auth rejected", now)
+                        return
+                    }
+                    let _ = flush(mut p.to_up, p.fd)
+                    continue
+                },
+                .SocksAuth => {
+                    if p.rx_buf.len() < 2 { break }
+                    let ok = p.rx_buf.byte(1) == 0
+                    p.rx_buf.consume(2)
+                    if !ok {
+                        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "socks auth failed", now)
+                        return
+                    }
+                    let _ = probe_send_bytes(mut p, client_request(p.target_host, p.target_port))
+                    p.phase = .SocksReq
+                    let _ = flush(mut p.to_up, p.fd)
+                    continue
+                },
+                .SocksReq => {
+                    match parse_connect_reply(p.rx_buf.view_of()) {
+                        .NeedMore => break,
+                        .Bad => {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "bad socks reply", now)
+                            return
+                        },
+                        .Ok(rep) => {
+                            p.rx_buf.consume(rep.consumed)
+                            if rep.code != 0 {
+                                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "socks connect failed", now)
+                                return
+                            }
+                            let _ = probe_send_bytes(mut p, probe_http_get_bytes(p.target_host, p.target_port, p.target_path))
+                            p.phase = .HttpRead
+                            let _ = flush(mut p.to_up, p.fd)
+                            continue
+                        },
+                    }
+                },
+                .HttpConnect => {
+                    match parse_http_response(p.rx_buf.view_of()) {
+                        .NeedMore => break,
+                        .Bad => {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "bad http connect", now)
+                            return
+                        },
+                        .Ok(rep) => {
+                            p.rx_buf.consume(rep.consumed)
+                            if rep.status < 200 || rep.status >= 300 {
+                                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "http connect rejected", now)
+                                return
+                            }
+                            let _ = probe_send_bytes(mut p, probe_http_get_bytes(p.target_host, p.target_port, p.target_path))
+                            p.phase = .HttpRead
+                            let _ = flush(mut p.to_up, p.fd)
+                            continue
+                        },
+                    }
+                },
+                .HttpRead => {
+                    match parse_http_response(p.rx_buf.view_of()) {
+                        .NeedMore => break,
+                        .Bad => {
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "bad http response", now)
+                            return
+                        },
+                        .Ok(rep) => {
+                            if rep.status >= 100 && rep.status < 600 {
+                                probe_succeed(mut srv, mut poll, p, now)
+                                return
+                            }
+                            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "http status error", now)
+                            return
+                        },
+                    }
+                },
+                _ => break,
+            }
+        }
+        if ended {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "unexpected eof", now)
+            return
+        }
+    }
+    probe_sync_interest(mut poll, p)
+    srv.probes.active.insert(pid, p)
 }
 
 /// Expire timed-out probes and launch periodic background healthchecks when due.
-pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } {
     let now = now_ms()
     let expired: Vec<u64> = []
     for pid in srv.probes.active.keys_view() {
@@ -149,9 +602,19 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             let outs = srv.outbounds.clone()
             for ob in outs {
                 if !(ob.kind is .Direct | .Reject) {
-                    let _ = start_probe(mut srv, mut poll, ob, srv.cfg.timeouts.connect_ms, 0)
+                    let _ = start_probe(mut srv, mut poll, ob, "", srv.cfg.timeouts.connect_ms, 0)
                 }
             }
         }
     }
+}
+
+test "parse_probe_http_url parses host, port and path" {
+    let .Some(a) = parse_probe_http_url("http://www.gstatic.com/generate_204") else { assert false; return }
+    assert a.0 == "www.gstatic.com" && a.1 == 80 && a.2 == "/generate_204"
+    let .Some(b) = parse_probe_http_url("http://127.0.0.1:8080/health") else { assert false; return }
+    assert b.0 == "127.0.0.1" && b.1 == 8080 && b.2 == "/health"
+    let .Some(c) = parse_probe_http_url("http://example.com") else { assert false; return }
+    assert c.0 == "example.com" && c.1 == 80 && c.2 == "/"
+    assert parse_probe_http_url("https://example.com") is .None
 }
