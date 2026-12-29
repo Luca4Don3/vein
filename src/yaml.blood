@@ -249,7 +249,7 @@ priv fn rule_from_csv(raw: str) -> Option<RuleSource> {
             no_resolve: false,
         })
     }
-    if kind == "and" || kind == "or" || kind == "not" {
+    if kind == "and" || kind == "or" || kind == "not" || kind == "domain_regex" {
         let first = try { s.find(",")? } catch { std.NotFound { .. } => return .None }
         let .Some(last) = last_top_level_comma(s) else { return .None }
         if last <= first { return .None }
@@ -722,4 +722,17 @@ rules:
     assert cfg.rules[0].value == "((DOMAIN-SUFFIX,example.com),(DST-PORT,443))"
     assert cfg.rules[1].kind == "NOT" && cfg.rules[1].outbound == "reject"
     assert cfg.rules[2].outbound == "PROXY"
+}
+
+test "parse domain regex rules from YAML" {
+    let yaml = r#"
+rules:
+  - DOMAIN-REGEX,^ads[.]+,REJECT
+  - MATCH,DIRECT
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.rules.len() == 2
+    assert cfg.rules[0].kind == "DOMAIN-REGEX"
+    assert cfg.rules[0].value == "^ads[.]+"
+    assert cfg.rules[0].outbound == "reject"
 }

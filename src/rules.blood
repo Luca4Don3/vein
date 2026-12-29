@@ -203,6 +203,7 @@ pub enum RuleKind {
     DomainSuffix
     DomainKeyword
     DomainWildcard
+    DomainRegex
     IpCidr
     SrcIpCidr
     GeoIp
@@ -224,6 +225,7 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .DomainSuffix => "DOMAIN-SUFFIX",
         .DomainKeyword => "DOMAIN-KEYWORD",
         .DomainWildcard => "DOMAIN-WILDCARD",
+        .DomainRegex => "DOMAIN-REGEX",
         .IpCidr => "IP-CIDR",
         .SrcIpCidr => "SRC-IP-CIDR",
         .GeoIp => "GEOIP",
@@ -250,6 +252,7 @@ pub struct Rule {
     pub port_end: u16
     pub no_resolve: bool
     pub children: Vec<Rule>
+    pub matcher: Option<regex.Matcher>
 }
 
 @derive(Copy)
@@ -467,6 +470,15 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .DomainSuffix => ctx.host.len() > 0 && suffix_match(ctx.host, r.value),
         .DomainKeyword => ctx.host.len() > 0 && r.value.len() > 0 && ctx.host.contains(r.value),
         .DomainWildcard => ctx.host.len() > 0 && wildcard_match(ctx.host, r.value),
+        .DomainRegex => {
+            if ctx.host.len() == 0 {
+                false
+            } else if r.matcher is .Some(m) {
+                regex.is_match(m, ctx.host)
+            } else {
+                false
+            }
+        },
         .IpCidr => if ctx.dest_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
         .SrcIpCidr => if ctx.src_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
         .GeoIp => {
@@ -631,6 +643,7 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, providers: Map<str,
             port_end: 0,
             no_resolve: false,
             children: children,
+            matcher: .None,
         }
     } else {
         compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, providers, true, depth + 1)?
@@ -649,6 +662,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         port_end: 0,
         no_resolve: src.no_resolve,
         children: [],
+        matcher: .None,
     }
     if norm == "domain" {
         r.kind = .Domain
@@ -658,6 +672,11 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         r.kind = .DomainKeyword
     } else if norm == "domain_wildcard" {
         r.kind = .DomainWildcard
+    } else if norm == "domain_regex" {
+        r.kind = .DomainRegex
+        r.matcher = try { .Some(regex.Matcher.compile(value, regex.CompileOptions {})?) } catch {
+            regex.Refused { .. } => fail ConfigError { msg: "bad DOMAIN-REGEX: $value" },
+        }
     } else if norm == "ip_cidr" || norm == "ip_cidr6" {
         r.kind = .IpCidr
         r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad IP-CIDR: $value" } }
@@ -929,4 +948,16 @@ test "logical AND/OR/NOT rules" {
     assert d3.outbound == "reject-or" && d3.matched.starts_with("OR,")
     let d4 = decide(rs, "ads.test", .None, .None, 443)
     assert d4.outbound == "proxy" && d4.matched == "MATCH"
+}
+
+test "domain regex rules" {
+    let sources: Vec<RuleSource> = [
+        RuleSource { kind: "domain_regex", value: "^ads[.]", outbound: "reject" },
+        RuleSource { kind: "match", value: "", outbound: "direct" },
+    ]
+    let rs = build_rules(sources, move Map.new(), "direct")?
+    let d1 = decide(rs, "ads.example.com", .None, .None, 443)
+    assert d1.outbound == "reject" && d1.matched.starts_with("DOMAIN-REGEX,")
+    let d2 = decide(rs, "example.com", .None, .None, 443)
+    assert d2.outbound == "direct"
 }
