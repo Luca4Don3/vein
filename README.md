@@ -57,7 +57,8 @@ through as opaque bytes.
   - `url-test`: lowest-latency selection with configurable `tolerance_ms`.
   - Recursive group resolution with cycle protection and per-connection chain tracking.
 - **Rules & Rule Providers** (evaluated top to bottom, first match wins)
-  - `domain`, `domain_suffix`, `domain_keyword`, `domain_wildcard` (`*.`, `+.`, `**`, `?`)
+  - `domain`, `domain_suffix`, `domain_keyword`, `domain_wildcard` (`*.`, `+.`, `**`, `?`), `domain_regex`
+  - `AND` / `OR` / `NOT` with nested parenthesized child rules
   - `ip_cidr` (`ip_cidr6`), `src_ip_cidr`, `geoip` (sorted/merged $O(\log N)$ IPv4 `IpSet` binary search)
   - `dst_port` (`port`) and `src_port` (single port or `lo-hi` range)
   - `in_name`, `in_type`, `network`, `rule_set` (external `domain`, `ipcidr`, `classical` rule-provider files)
@@ -204,6 +205,11 @@ optional `strategy` (`round-robin` or `consistent-hashing`) and
 `rule_providers` maps a name to a local file with `behavior` `domain`,
 `ipcidr`, or `classical`. Remote providers and subscription URLs are not
 fetched; place the files on disk and point `path` at them.
+
+`proxy_providers` supports local `file` entries (`path`) and exposes them at
+`GET /providers/proxies`. A group can pull a provider's proxies with
+`use: [provider-name]`; explicit `proxies` and provider members are merged.
+Remote HTTP providers, subscriptions and provider health checks are future work.
 
 ### Rule semantics
 
