@@ -626,7 +626,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
     }
 }
 
-priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let new_cfg = try { load_config(path)? } catch {
         ConfigError { msg } => return .Err(msg),
         std.sys.IoError { path: err_path, kind } => return .Err("cannot read $err_path ($kind)"),
@@ -696,7 +696,7 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
     .Ok(())
 }
 
-pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
     let raw = s.inbuf.view_of()
     let .Some(end) = header_end(raw) else { return false }
     let head_bytes = raw[0..end]

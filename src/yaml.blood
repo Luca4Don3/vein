@@ -449,6 +449,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                             kind: unquote_yaml(m.get_cloned("type") ?? "file"),
                             path: unquote_yaml(m.get_cloned("path") ?? ""),
                             url: unquote_yaml(m.get_cloned("url") ?? ""),
+                            ca: unquote_yaml(m.get_cloned("ca") ?? ""),
                             interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0,
                         })
                         cur_prov_name = ""
@@ -463,6 +464,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                     if k == "type" { held.kind = unquote_yaml(kv.1) }
                     if k == "path" { held.path = unquote_yaml(kv.1) }
                     if k == "url" { held.url = unquote_yaml(kv.1) }
+                    if k == "ca" { held.ca = unquote_yaml(kv.1) }
                     if k == "interval" { held.interval_s = std.num.parse_u64(unquote_yaml(kv.1)) ?? 0 }
                     cfg.proxy_providers.insert(cur_prov_name.clone(), held)
                 }

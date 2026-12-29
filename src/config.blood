@@ -32,8 +32,10 @@ pub struct OutboundCfg {
 @derive(std.Json)
 pub struct ProxyProviderCfg {
     pub kind: str = "file"
+    pub type: str = ""
     pub path: str = ""
     pub url: str = ""
+    pub ca: str = ""
     pub interval_s: u64 = 3600
 }
 
@@ -270,21 +272,38 @@ priv fn parse_provider_yaml(text: str, pname: str) -> Config fails { ConfigError
 
 /// Load local proxy-provider files and append their proxies to the members of
 /// every group that lists the provider in `use`.
-pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
+pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { ConfigError, std.sys.IoError, std.Malformed } {
     if cfg.proxy_providers.len() == 0 {
         return cfg
     }
     let provider_names: Map<str, Vec<str>> = Map.new()
     for pname in cfg.proxy_providers.keys_view() {
         let p = cfg.proxy_providers.get_cloned(pname) ?? ProxyProviderCfg {}
-        let kind = ascii_lower(p.kind.trim())
-        if kind != "file" {
-            fail ConfigError { msg: "proxy provider $pname: only local file providers are implemented" }
+        let kind = ascii_lower(if p.type.len() > 0 { p.type.clone() } else { p.kind.clone() }.trim())
+        let text = if kind == "file" {
+            if p.path.trim().len() == 0 {
+                fail ConfigError { msg: "proxy provider $pname: path is required" }
+            }
+            std.sys.Fs.read_text(p.path)?
+        } else if kind == "http" || kind == "https" {
+            if p.url.trim().len() == 0 {
+                fail ConfigError { msg: "proxy provider $pname: url is required" }
+            }
+            let .Some((scheme, host, port, path)) = parse_fetch_url(p.url) else {
+                fail ConfigError { msg: "proxy provider $pname: bad url ${p.url}" }
+            }
+            let fetched = if scheme == "https" {
+                https_get(host, port, path, p.ca)
+            } else {
+                http_get(host, port, path)
+            }
+            let .Some(body) = fetched else {
+                fail ConfigError { msg: "proxy provider $pname: fetch failed" }
+            }
+            bytes_text(body.view_of())
+        } else {
+            fail ConfigError { msg: "proxy provider $pname: unsupported type ${p.kind}" }
         }
-        if p.path.trim().len() == 0 {
-            fail ConfigError { msg: "proxy provider $pname: path is required" }
-        }
-        let text = std.sys.Fs.read_text(p.path)?
         let provider_cfg = parse_provider_yaml(text, pname)?
         let names: Vec<str> = []
         for ob in provider_cfg.outbounds {
@@ -328,7 +347,7 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs } f
 }
 
 /// Read, decode (JSON or Mihomo YAML) and validate a config file.
-pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ConfigError } {
+pub fn load_config(path: str) -> Config needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed, ConfigError } {
     let text = std.sys.Fs.read_text(path)?
     let low = ascii_lower(path.trim())
     let cfg = if low.ends_with(".yaml") || low.ends_with(".yml") {

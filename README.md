@@ -17,8 +17,9 @@ Status: pre-alpha, built and exercised with Blood `0.0.24` on Linux x86-64
 installed toolchain).
 Blood itself is pre-alpha; treat Vein as an engineering prototype, not a
 hardened production proxy. Crypto and TLS in Blood are explicitly unaudited.
-Vein does not terminate TLS and does not use Blood's TLS stack: HTTPS is passed
-through as opaque bytes.
+The proxy data plane does not terminate TLS: HTTPS is passed through as opaque
+bytes. Control-plane proxy-provider fetches do use Blood's early, unaudited TLS
+stack over HTTPS.
 
 ## What works today
 
@@ -206,10 +207,13 @@ optional `strategy` (`round-robin` or `consistent-hashing`) and
 `ipcidr`, or `classical`. Remote providers and subscription URLs are not
 fetched; place the files on disk and point `path` at them.
 
-`proxy_providers` supports local `file` entries (`path`) and exposes them at
+`proxy_providers` supports local `file` entries (`path`) and remote `http` /
+`https` URLs (`url`, optional `ca` for a private CA) and exposes them at
 `GET /providers/proxies`. A group can pull a provider's proxies with
 `use: [provider-name]`; explicit `proxies` and provider members are merged.
-Remote HTTP providers, subscriptions and provider health checks are future work.
+Remote fetches happen during config load and hot reload, so a slow provider can
+delay startup. Periodic refresh, subscription metadata and provider health
+checks are future work.
 
 ### Rule semantics
 
@@ -280,6 +284,7 @@ src/vless.blood         VLESS v0 TCP request encoder and response stripper
 src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
 src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
+src/tls_http.blood      blocking HTTPS client for control-plane provider fetches
 src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
 src/dns_wire.blood      DNS message parse/build/AAAA/cache-id helpers
@@ -392,6 +397,9 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - SOCKS5 `UDP ASSOCIATE` pins the relay to the TCP client's source address and
   drops flows whose outbound has no UDP support. Do not expose a UDP relay to an
   untrusted network without understanding that policy.
+- Control-plane HTTPS provider fetches use Blood's early TLS stack. Supply `ca`
+  for a private CA and treat this path as unaudited; it is not suitable as a
+  production trust boundary yet.
 - HTTPS is passed through; Vein does not see or validate certificates. Do not
   describe it as TLS interception.
 - Config can contain proxy credentials. Keep it `chmod 600` and out of Git if

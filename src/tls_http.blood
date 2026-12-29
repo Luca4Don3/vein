@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Minimal blocking HTTPS GET used for control-plane fetches (providers and
+/// subscriptions). The data plane must not call this from the event loop.
+pub fn https_get(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(addr) = resolve_addr(host, port, mut Map.new()) else { return .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .None }
+
+    let roots = if ca_path.len() > 0 {
+        let pem_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(ca_path)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(pem) = pem_opt else { std.sys.Net.close_quiet(fd); return .None }
+        let store_opt: Option<tls.TrustStore> = try { .Some(tls.TrustStore.from_pem(pem)?) } catch { _ => .None }
+        let .Some(store) = store_opt else { std.sys.Net.close_quiet(fd); return .None }
+        store
+    } else {
+        let store_opt: Option<tls.TrustStore> = try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+        let .Some(store) = store_opt else { std.sys.Net.close_quiet(fd); return .None }
+        store
+    }
+
+    let name = if parse_ip(host) is .Some(ip) {
+        match ip {
+            .V4(v4) => tls.ServerName.Ip4 { addr: v4.bits() },
+            .V6(v6) => {
+                let oct = v6.octets()
+                tls.ServerName.Ip6 { hi: std.bytes.load_u64_be(oct, 0), lo: std.bytes.load_u64_be(oct, 8) }
+            },
+        }
+    } else {
+        tls.ServerName.Dns { name: ascii_lower(host) }
+    }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: [] }
+
+    let seed_raw: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(raw_seed) = seed_raw else { std.sys.Net.close_quiet(fd); return .None }
+    let seed = [0u8; 32]
+    for i in 0..32 { seed[i] = raw_seed[i] }
+    let hs = tls.io.Handshake.client_manual(cfg, fd, seed, std.sys.Clock.wall())
+
+    let opened: Option<tls.io.Stream> = try {
+        loop (state = hs) {
+            match state.advance()? {
+                .Waiting { hs } => continue(hs),
+                .Open { stream } => break .Some(stream),
+            }
+        }
+    } catch { _ => .None }
+    let .Some(stream) = opened else { return .None }
+
+    let req = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: vein/0.3\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(req)
+    let sent: Option<tls.io.Stream> = loop (s = stream, off: u64 = 0) {
+        if off >= req_bytes.len() { break Option.Some(s) }
+        let (next, flow) = s.write(req_bytes[off..])
+        match flow {
+            .Moved { n } => {
+                if n == 0 {
+                    next.close()
+                    break Option.None
+                }
+                continue(next, off + n)
+            },
+            .Blocked => {
+                let flushed = next.flush()
+                if flushed is .Failed { next.close(); break Option.None }
+                continue(next, off)
+            },
+            _ => {
+                next.close()
+                break Option.None
+            },
+        }
+    }
+    let .Some(s) = sent else { return .None }
+
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let finished: Option<(tls.io.Stream, std.bytes.Bytes)> = loop (st = s, buf = body) {
+        let (next, flow) = st.read(mut buf)
+        match flow {
+            .Moved { n: _ } => continue(next, buf),
+            .Ended => break .Some((next, buf)),
+            .Blocked => {
+                let flushed = next.flush()
+                if flushed is .Failed {
+                    next.close()
+                    break Option.None
+                }
+                continue(next, buf)
+            },
+            .Failed { error: tls.Error.Truncated { .. } } => {
+                // A plain TCP EOF after the last record is acceptable for a
+                // control-plane GET; process the bytes already received.
+                break Option.Some((next, buf))
+            },
+            .Failed { error } => {
+                next.close()
+                break Option.None
+            },
+        }
+    }
+    let .Some((st, buf)) = finished else { return .None }
+    st.close()
+    .Some(https_body(buf.view_of()))
+}
+
+priv fn https_body(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if header_end(raw) is .Some(end) {
+        for i in end..raw.len() { out.push(raw[i]) }
+    } else {
+        for i in 0..raw.len() { out.push(raw[i]) }
+    }
+    out
+}
+
+
+
+/// Parse http(s)://host[:port][/path] into scheme, host, port and request path.
+pub fn parse_fetch_url(url: str) -> Option<(str, str, u16, str)> {
+    let s = url.trim()
+    let (scheme, default_port) = if starts_with_ignore_ascii(s, "https://") {
+        ("https", 443u16)
+    } else if starts_with_ignore_ascii(s, "http://") {
+        ("http", 80u16)
+    } else {
+        return .None
+    }
+    let rest = if scheme == "https" { s[8..] } else { s[7..] }
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0..slash].clone()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    let .Some(pair) = split_authority(authority, default_port) else { return .None }
+    .Some((scheme, pair.0, pair.1, path))
+}
+
+/// Minimal blocking plain-HTTP GET for provider URLs.
+pub fn http_get(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns } {
+    let .Some(addr) = resolve_addr(host, port, mut Map.new()) else { return .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let req = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: vein/0.3\r\nConnection: close\r\n\r\n"
+    let ok = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Net.close_quiet(fd); return .None }
+    let buf = std.bytes.Bytes.with_capacity(32768)
+    let closed = false
+    while !closed {
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { closed = true }
+    }
+    std.sys.Net.close_quiet(fd)
+    .Some(https_body(buf.view_of()))
+}
+
+test "parse provider fetch urls" {
+    let .Some(a) = parse_fetch_url("https://example.com/prov.yaml") else { assert false; return }
+    assert a.0 == "https" && a.1 == "example.com" && a.2 == 443 && a.3 == "/prov.yaml"
+    let .Some(b) = parse_fetch_url("http://127.0.0.1:8080/p?x=1") else { assert false; return }
+    assert b.0 == "http" && b.1 == "127.0.0.1" && b.2 == 8080 && b.3 == "/p?x=1"
+    let .Some(c) = parse_fetch_url("https://example.com") else { assert false; return }
+    assert c.2 == 443 && c.3 == "/"
+    assert parse_fetch_url("ftp://example.com/x") is .None
+}
