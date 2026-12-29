@@ -286,6 +286,9 @@ curl -fsS --max-time 5 -X PUT -H "Authorization: Bearer $API_SECRET" \
     -H "Content-Type: application/json" -d '{"name":"direct"}' \
     "http://127.0.0.1:$API_PORT/proxies/Select" >/dev/null
 
+echo "smoke: TUI dump"
+"$ROOT/vein" --tui-dump "127.0.0.1:$API_PORT" "$API_SECRET" 1 | grep -q 'Select' || fail "TUI dump did not show Select"
+
 echo "smoke: dashboard endpoints (/group, /providers/rules, /traffic, /memory)"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/group" | grep -q '"Select"' || fail "/group failed"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/providers/rules" | grep -q '"blocked"' || fail "/providers/rules failed"

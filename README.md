@@ -128,6 +128,28 @@ curl --socks5-hostname 127.0.0.1:7890 https://example.com/
 curl http://127.0.0.1:9090/stats
 ```
 
+## Terminal UI (TUI)
+
+Vein is managed from a terminal-only TUI; there is no GUI. Start an engine, then
+attach a second process to its controller:
+
+```sh
+./vein --tui 127.0.0.1:9090 [API_SECRET]
+```
+
+Tabs: `1` Overview, `2` Proxies, `3` Connections, `4` Rules, `5` Logs.
+Keys: `Tab`/number switches tabs, `j`/`k` moves, `Enter` advances a selected
+proxy group to its next member, `d`/`D` closes one/all connections, `m`
+cycles rule/global/direct, `r` refreshes and `q` quits. It polls the existing
+REST controller about once per second and uses raw terminal mode through
+`std.sys.Tty`.
+
+For scripted checks or a terminal without raw mode, dump one frame instead:
+
+```sh
+./vein --tui-dump 127.0.0.1:9090 [API_SECRET] [TAB]
+```
+
 ## Configuration
 
 See [config.example.json](config.example.json) for a complete file. Only
@@ -277,6 +299,7 @@ src/engine_proto.blood  handshake driving, routing, dial, upstream protocols
 src/api.blood           Mihomo-compatible REST/WS controller & hot-reload
 src/ws.blood            RFC 6455 WebSocket server/client handshake and framing
 src/logger.blood        bounded ring-buffer logger backing stderr and /logs
+src/tui.blood           terminal-only controller client (no GUI)
 src/groups.blood        proxy groups (select/fallback/load-balance/url-test)
 src/probe.blood         non-blocking active TCP delay prober
 src/ss.blood            Shadowsocks AEAD & Shadowsocks 2022 (BLAKE3) codec

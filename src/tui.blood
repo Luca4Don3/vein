@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+@derive(std.Json)
+pub struct TuiProxy {
+    pub name: str = ""
+    pub type: str = ""
+    pub now: str = ""
+    pub all: Vec<str> = []
+    pub alive: bool = true
+}
+
+@derive(std.Json)
+pub struct TuiProxies {
+    pub proxies: Map<str, TuiProxy> = Map.new()
+}
+
+@derive(std.Json)
+pub struct TuiStats {
+    pub mode: str = ""
+    pub active: u64 = 0
+    pub accepted: u64 = 0
+    pub rejected: u64 = 0
+    pub failed: u64 = 0
+    pub up_bytes: u64 = 0
+    pub down_bytes: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TuiRule {
+    pub type: str = ""
+    pub payload: str = ""
+    pub proxy: str = ""
+}
+
+@derive(std.Json)
+pub struct TuiRules {
+    pub rules: Vec<TuiRule> = []
+}
+
+@derive(std.Json)
+pub struct TuiMeta {
+    pub host: str = ""
+    pub destinationPort: str = ""
+    pub sourceIP: str = ""
+}
+
+@derive(std.Json)
+pub struct TuiConn {
+    pub id: str = ""
+    pub metadata: TuiMeta = TuiMeta {}
+    pub upload: u64 = 0
+    pub download: u64 = 0
+    pub rule: str = ""
+}
+
+@derive(std.Json)
+pub struct TuiConns {
+    pub connections: Vec<TuiConn> = []
+}
+
+@derive(std.Json)
+pub struct TuiLog {
+    pub type: str = ""
+    pub payload: str = ""
+}
+
+@derive(std.Json)
+pub struct TuiLogs {
+    pub logs: Vec<TuiLog> = []
+}
+
+pub struct TuiState {
+    pub api: str
+    pub secret: str
+    pub tab: u8
+    pub sel: u64
+    pub mode: str
+    pub stats: TuiStats
+    pub proxies: Map<str, TuiProxy>
+    pub proxy_names: Vec<str>
+    pub rules: Vec<TuiRule>
+    pub conns: Vec<TuiConn>
+    pub logs: Vec<TuiLog>
+    pub message: str
+    pub cols: u64
+    pub rows: u64
+    pub force: bool
+    pub quit: bool
+}
+
+pub fn TuiState.new(api: str, secret: str) -> TuiState {
+    TuiState {
+        api: api.clone(),
+        secret: secret.clone(),
+        tab: 0u8,
+        sel: 0u64,
+        mode: "?",
+        stats: TuiStats {},
+        proxies: Map.new(),
+        proxy_names: [],
+        rules: [],
+        conns: [],
+        logs: [],
+        message: "",
+        cols: 100u64,
+        rows: 32u64,
+        force: true,
+        quit: false,
+    }
+}
+
+priv fn tui_env_u64(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(key) else { return fallback }
+    std.num.parse_u64(text.trim()) ?? fallback
+}
+
+priv fn tui_size() -> (u64, u64) needs { std.sys.Env } {
+    let cols = std.num.clamp(tui_env_u64("COLUMNS", 100), 40, 240)
+    let rows = std.num.clamp(tui_env_u64("LINES", 32), 10, 80)
+    (cols, rows)
+}
+
+priv fn tui_fit(s: str, width: u64) -> str {
+    if s.len() <= width {
+        s.clone()
+    } else {
+        s[0..width].clone()
+    }
+}
+
+priv fn tui_human(n: u64) -> str {
+    if n < 1024 { "${n}B" } else if n < 1048576 { "${n / 1024}K" } else if n < 1073741824 { "${n / 1048576}M" } else { "${n / 1073741824}G" }
+}
+
+priv fn tui_json(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") } else if c == '\\' { out.push_str("\\\\") } else if c < 0x20u8 { out.push_byte('?') } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn tui_url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            let hi = c >> 4u8
+            let lo = c & 15u8
+            out.push_byte(if hi < 10u8 { '0' + hi } else { 'A' + (hi - 10u8) })
+            out.push_byte(if lo < 10u8 { '0' + lo } else { 'A' + (lo - 10u8) })
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub struct ApiResp {
+    pub status: u16
+    pub body: str
+}
+
+priv fn api_call(api: str, secret: str, method: str, path: str, body: str) -> Option<ApiResp> needs { std.sys.Net, std.sys.Dns } {
+    let .Some(addr) = parse_hostport(api) else { return .None }
+    let port = if addr.port() == 0 { 9090u16 } else { addr.port() }
+    let .Some(remote) = resolve_addr(addr.ip().text(), port, mut Map.new()) else { return .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(remote, .None)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let req = std.bytes.Bytes.with_capacity(512 + body.len())
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(api)
+    req.push_str("\r\nConnection: close\r\n")
+    if secret.len() > 0 {
+        req.push_str("Authorization: Bearer ")
+        req.push_str(secret)
+        req.push_str("\r\n")
+    }
+    if body.len() > 0 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len() > 0 { req.push_str(body) }
+    let sent = try { std.sys.Net.send(fd, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { std.sys.Net.close_quiet(fd); return .None }
+    let raw = std.bytes.Bytes.with_capacity(65536)
+    let closed = false
+    while !closed {
+        let got = try { std.sys.Net.recv_upto(fd, mut raw, 65536)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { closed = true }
+    }
+    std.sys.Net.close_quiet(fd)
+    let .Some(end) = header_end(raw.view_of()) else { return .None }
+    let head = bytes_text(raw.view_of()[0..end])
+    let status = api_status(head)
+    .Some(ApiResp { status: status, body: bytes_text(raw.view_of()[end..]) })
+}
+
+priv fn api_status(head: str) -> u16 {
+    for line in head.lines() {
+        let t = line.trim()
+        if t.starts_with("HTTP/") {
+            let sp = try { t.find(" ")? } catch { std.NotFound { .. } => return 0 }
+            let rest = t[(sp + 1)..]
+            let n = if rest.len() >= 3 { rest[0..3] } else { rest }
+            return (std.num.parse_u64(n) ?? 0).to_u16()
+        }
+    }
+    0
+}
+
+priv fn api_get(api: str, secret: str, path: str) -> Option<str> needs { std.sys.Net, std.sys.Dns } {
+    let .Some(resp) = api_call(api, secret, "GET", path, "") else { return .None }
+    if resp.status == 200 { .Some(resp.body) } else { .None }
+}
+
+priv fn api_ok(api: str, secret: str, method: str, path: str, body: str) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let .Some(resp) = api_call(api, secret, method, path, body) else { return false }
+    resp.status >= 200 && resp.status < 300
+}
+
+priv fn refresh(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    if api_get(st.api, st.secret, "/stats") is .Some(body) {
+        st.stats = std.json.decode<TuiStats>(body) ?? st.stats
+        st.mode = st.stats.mode.clone()
+    }
+    if api_get(st.api, st.secret, "/proxies") is .Some(body) {
+        let parsed = std.json.decode<TuiProxies>(body) ?? TuiProxies {}
+        st.proxies = parsed.proxies
+        let names: Vec<str> = []
+        for n in st.proxies.keys_view() { names.push(n.clone()) }
+        st.proxy_names = names
+    }
+    if api_get(st.api, st.secret, "/rules") is .Some(body) {
+        let parsed = std.json.decode<TuiRules>(body) ?? TuiRules {}
+        st.rules = parsed.rules
+    }
+    if api_get(st.api, st.secret, "/connections") is .Some(body) {
+        let parsed = std.json.decode<TuiConns>(body) ?? TuiConns {}
+        st.conns = parsed.connections
+    }
+    if api_get(st.api, st.secret, "/logs") is .Some(body) {
+        let parsed = std.json.decode<TuiLogs>(body) ?? TuiLogs {}
+        st.logs = parsed.logs
+    }
+    st.force = false
+}
+
+priv fn selected_name(st: TuiState) -> Option<str> {
+    if st.sel < st.proxy_names.len() { .Some(st.proxy_names[st.sel].clone()) } else { .None }
+}
+
+priv fn find_member(p: TuiProxy, name: str) -> Option<u64> {
+    for i in 0..p.all.len() {
+        if p.all[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn action_enter(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    if st.tab != 1 { return }
+    let .Some(name) = selected_name(st) else { return }
+    let .Some(p) = st.proxies.get_cloned(name) else { return }
+    if p.all.len() == 0 { return }
+    let cur = find_member(p, p.now.clone()) ?? 0
+    let next = (cur + 1) % p.all.len()
+    let member = p.all[next].clone()
+    let body = "{\"name\":${tui_json(member.clone())}}"
+    let ok = api_ok(st.api, st.secret, "PUT", "/proxies/${tui_url_encode(name.clone())}", body)
+    st.message = if ok { "selected $name -> $member" } else { "select failed" }
+    st.force = true
+}
+
+priv fn action_mode(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    let next = if st.mode == "rule" { "global" } else if st.mode == "global" { "direct" } else { "rule" }
+    let ok = api_ok(st.api, st.secret, "PATCH", "/configs", "{\"mode\":\"${next}\"}")
+    st.mode = next.clone()
+    st.message = if ok { "mode -> $next" } else { "mode change failed" }
+    st.force = true
+}
+
+priv fn action_delete(mut st: TuiState, all: bool) needs { std.sys.Net, std.sys.Dns } {
+    if st.tab != 2 { return }
+    if all {
+        let ok = api_ok(st.api, st.secret, "DELETE", "/connections", "")
+        st.message = if ok { "closed all connections" } else { "close failed" }
+    } else if st.sel < st.conns.len() {
+        let id = st.conns[st.sel].id.clone()
+        let ok = api_ok(st.api, st.secret, "DELETE", "/connections/${tui_url_encode(id)}", "")
+        st.message = if ok { "closed connection" } else { "close failed" }
+    }
+    st.force = true
+}
+
+priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns } {
+    if key == 'q' { st.quit = true; return }
+    if key == 9 { st.tab = (st.tab + 1u8) % 5u8; st.sel = 0; st.force = true; return }
+    if key >= '1' && key <= '5' { st.tab = key - '1'; st.sel = 0; st.force = true; return }
+    if key == 'j' { st.sel += 1; st.force = true; return }
+    if key == 'k' { if st.sel > 0 { st.sel -= 1 }; st.force = true; return }
+    if key == 'r' { st.force = true; return }
+    if key == 'm' { action_mode(mut st); return }
+    if key == 13 || key == 10 { action_enter(mut st); return }
+    if key == 'd' { action_delete(mut st, false); return }
+    if key == 'D' { action_delete(mut st, true); return }
+}
+
+priv fn render(st: TuiState) -> Vec<str> {
+    let lines: Vec<str> = []
+    let w = st.cols
+    let head = "vein TUI  api=${st.api}  mode=${st.mode}  active=${st.stats.active}  up/down=${tui_human(st.stats.up_bytes)}/${tui_human(st.stats.down_bytes)}"
+    lines.push(tui_fit(head, w))
+    let tabs = "1 Overview  2 Proxies  3 Connections  4 Rules  5 Logs"
+    let tnum = (st.tab + 1u8).to_u64()
+    lines.push(tui_fit("[${tnum}] ${tabs}", w))
+    let body_rows = if st.rows > 4 { st.rows - 3 } else { 1 }
+    if st.tab == 0 {
+        lines.push("accepted=${st.stats.accepted} rejected=${st.stats.rejected} failed=${st.stats.failed}")
+        lines.push("proxy groups/nodes=${st.proxy_names.len()}  rules=${st.rules.len()}  connections=${st.conns.len()}")
+        lines.push("use 2/3/4/5 to inspect; Tab cycles; m switches mode; q quits")
+    } else if st.tab == 1 {
+        for i in 0..st.proxy_names.len() {
+            if lines.len() >= body_rows + 2 { break }
+            let name = st.proxy_names[i]
+            let .Some(p) = st.proxies.get_cloned(name) else { continue }
+            let mark = if i == st.sel { ">" } else { " " }
+            let now = if p.now.len() > 0 { " now=${p.now}" } else { "" }
+            let line = "${mark} ${p.name} [${p.type}]${now}"
+            lines.push(tui_fit(line, w))
+        }
+        if st.proxy_names.len() == 0 { lines.push("(no proxies; is the API address correct?)") }
+    } else if st.tab == 2 {
+        for i in 0..st.conns.len() {
+            if lines.len() >= body_rows + 2 { break }
+            let c = st.conns[i]
+            let mark = if i == st.sel { ">" } else { " " }
+            let line = "${mark} ${c.id} ${c.metadata.host}:${c.metadata.destinationPort} up=${tui_human(c.upload)} down=${tui_human(c.download)} rule=${c.rule}"
+            lines.push(tui_fit(line, w))
+        }
+        if st.conns.len() == 0 { lines.push("(no active connections)") }
+    } else if st.tab == 3 {
+        for i in 0..st.rules.len() {
+            if lines.len() >= body_rows + 2 { break }
+            let r = st.rules[i]
+            let line = "${r.type},${r.payload} -> ${r.proxy}"
+            lines.push(tui_fit(line, w))
+        }
+    } else {
+        let start = if st.logs.len() > body_rows { st.logs.len() - body_rows } else { 0 }
+        for i in start..st.logs.len() {
+            if lines.len() >= body_rows + 2 { break }
+            let l = st.logs[i]
+            lines.push(tui_fit("[${l.type}] ${l.payload}", w))
+        }
+    }
+    while lines.len() < st.rows - 1 { lines.push("") }
+    lines.push(tui_fit("q quit | Tab/1-5 tabs | j/k move | Enter select | d/D close | m mode | r refresh  ${st.message}", w))
+    lines
+}
+
+priv fn draw(st: TuiState) needs { std.sys.Stdio } {
+    let lines = render(st)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("\x1b[H\x1b[2J\x1b[?25l")
+    for line in lines {
+        out.push_str(line)
+        out.push_str("\r\n")
+    }
+    out.push_str("\x1b[?25h")
+    std.sys.Stdio.write_out(out.view_of()) ?? ()
+}
+
+pub fn run_tui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Env } {
+    let dump = args[0] == "--tui-dump"
+    let api = if args.len() > 1 { args[1].clone() } else { "127.0.0.1:9090".clone() }
+    let secret = if args.len() > 2 { args[2].clone() } else { "".clone() }
+    let st = TuiState.new(api, secret)
+    let (cols, rows) = tui_size()
+    st.cols = cols
+    st.rows = rows
+    if dump && args.len() > 3 {
+        st.tab = (std.num.parse_u64(args[3]) ?? 0).to_u8()
+        if st.tab > 4u8 { st.tab = 4u8 }
+    }
+    refresh(mut st)
+    if dump {
+        for line in render(st) {
+            std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+        }
+        return 0
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("vein: --tui needs an interactive terminal")
+        return 2
+    }
+    let in_fd = std.os.from_raw(0)
+    let mode_opt: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(in_fd)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(old_mode) = mode_opt else {
+        let _ = std.os.into_raw(move in_fd)
+        std.sys.Stdio.eprintln("vein: cannot enter raw mode")
+        return 1
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?1049h\x1b[?25l")) ?? ()
+    let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(poll) = poll_opt else {
+        std.sys.Tty.restore(in_fd, old_mode) ?? ()
+        let _ = std.os.into_raw(move in_fd)
+        std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?25h\x1b[?1049l")) ?? ()
+        return 1
+    }
+    let _ = watch(mut poll, 0, 1, std.sys.Interest.of(.Readable))
+    let next: u64 = 0
+    draw(st)
+    loop {
+        let ready = std.Vec.with_capacity(8)
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(500_000_000)) ?? 0
+        for i in 0..ready.len() {
+            if ready[i].readable {
+                let inbuf = std.bytes.Bytes.with_capacity(64)
+                let got = std.sys.Stdio.read_in(mut inbuf) ?? 0
+                for k in 0..got { handle_key(mut st, inbuf.byte(k)) }
+            }
+        }
+        let now = now_ms()
+        if st.force || now >= next {
+            refresh(mut st)
+            draw(st)
+            next = now + 1000
+        }
+        if st.quit { break }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Tty.restore(in_fd, old_mode) ?? ()
+    let _ = std.os.into_raw(move in_fd)
+    std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?25h\x1b[?1049l")) ?? ()
+    0
+}

@@ -27,6 +27,7 @@ private free functions.
 - `src/{http,socks5,dns_*,sniff,ws}.blood` wire codecs.
 - `src/{ss,vless,udp_relay,groups,probe}.blood` outbounds, UDP relay, groups, health probes.
 - `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
+- `src/tui.blood` terminal-only controller client (`vein --tui`; no GUI).
 - `src/{rules,config,transparent,net_io,route,util}.blood` support.
 - `docs/vpn-split.md` gateway setup; `scripts/vein-nft.sh` helper.
 - Example configs live in `examples/`; `config.example.json` is the full one.
