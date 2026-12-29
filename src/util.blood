@@ -15,6 +15,17 @@ pub fn ascii_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
+/// True for 127.0.0.0/8 and ::1.
+pub fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 127
+        },
+        .V6(v6) => v6.text() == "::1",
+    }
+}
+
 /// Constant-time byte equality for credentials and bearer tokens.
 pub fn ct_eq(a: str, b: str) -> bool {
     if a.len() != b.len() {
@@ -92,6 +103,14 @@ pub fn bytes_text(b: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(b.len())
     out.push_bytes(b)
     out.into_str_lossy()
+}
+
+test "loopback address detection" {
+    assert is_loopback_ip(.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?))
+    assert is_loopback_ip(.V4(std.sys.Ipv4Addr.parse("127.10.0.2")?))
+    assert !is_loopback_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    assert is_loopback_ip(.V6(std.sys.Ipv6Addr.parse("::1")?))
+    assert !is_loopback_ip(.V6(std.sys.Ipv6Addr.parse("2001:db8::1")?))
 }
 
 test "ct_eq accepts only identical bytes" {

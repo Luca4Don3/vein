@@ -151,7 +151,12 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
                 }
             }
         } else if s.phase is .ApiRead {
-            let room = handshake_read(s.inbuf.len())
+            let room = if s.inbuf.len() < API_BODY_MAX {
+                let left = API_BODY_MAX - s.inbuf.len()
+                if left > HANDSHAKE_READ { HANDSHAKE_READ } else { left }
+            } else {
+                0
+            }
             if room > 0 {
                 match recv_into(s.client, mut s.inbuf, room) {
                     .Ended => s.client_eof = true,
@@ -161,11 +166,12 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
             }
             if header_end(s.inbuf.view_of()) is .Some(end) {
                 let need_body = content_length(s.inbuf.view_of()[0..end])
+                if need_body > API_BODY_MAX || end + need_body > API_BODY_MAX { return false }
                 if s.inbuf.len() >= end + need_body || s.client_eof {
                     return api_respond(mut srv, mut poll, mut s)
                 }
             }
-            if s.inbuf.len() >= HANDSHAKE_MAX { return false }
+            if s.inbuf.len() >= API_BODY_MAX { return false }
         } else {
             let room = handshake_read(s.inbuf.len())
             if room > 0 {

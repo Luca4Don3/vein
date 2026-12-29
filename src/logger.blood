@@ -57,6 +57,8 @@ pub struct RingLogger {
     pub cap: u64
     pub next_seq: u64
     pub min_level: LogLevel
+    /// Next slot to overwrite once the ring is full.
+    pub head: u64
 }
 
 pub fn RingLogger.new(cap: u64, level_str: str) -> RingLogger {
@@ -66,6 +68,7 @@ pub fn RingLogger.new(cap: u64, level_str: str) -> RingLogger {
         cap: max_cap,
         next_seq: 1,
         min_level: parse_log_level(level_str),
+        head: 0,
     }
 }
 
@@ -77,18 +80,31 @@ pub fn RingLogger.record(mut lg: RingLogger, level: LogLevel, msg: str) {
     if level is .Silent { return }
     let seq = lg.next_seq
     lg.next_seq += 1
-    if lg.entries.len() >= lg.cap {
-        let kept: Vec<LogEntry> = []
-        for i in 1..lg.entries.len() {
-            kept.push(LogEntry {
-                seq: lg.entries[i].seq,
-                level: lg.entries[i].level,
-                payload: lg.entries[i].payload.clone(),
-            })
-        }
-        lg.entries = kept
+    let entry = LogEntry { seq: seq, level: level, payload: msg.clone() }
+    if lg.entries.len() < lg.cap {
+        lg.entries.push(entry)
+        lg.head = lg.entries.len() % lg.cap
+    } else if lg.cap > 0 {
+        lg.entries[lg.head] = entry
+        lg.head = (lg.head + 1) % lg.cap
     }
-    lg.entries.push(LogEntry { seq: seq, level: level, payload: msg.clone() })
+}
+
+/// Copy the retained entries in oldest -> newest order.
+pub fn RingLogger.recent(lg: RingLogger) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    let n = lg.entries.len()
+    if n < lg.cap {
+        for e in lg.entries {
+            out.push(LogEntry { seq: e.seq, level: e.level, payload: e.payload.clone() })
+        }
+    } else {
+        for i in 0..n {
+            let e = lg.entries[(lg.head + i) % lg.cap]
+            out.push(LogEntry { seq: e.seq, level: e.level, payload: e.payload.clone() })
+        }
+    }
+    out
 }
 
 pub fn RingLogger.log(mut lg: RingLogger, level: LogLevel, msg: str) needs { std.sys.Stdio } {
@@ -107,9 +123,10 @@ test "ring logger enforces capacity and level ranking" {
     lg.record(.Info, "i1")
     lg.record(.Warning, "w1")
     lg.record(.Error, "e1")
-    assert lg.entries.len() == 3
-    assert lg.entries[0].seq == 2 && lg.entries[0].payload == "i1"
-    assert lg.entries[2].seq == 4 && lg.entries[2].payload == "e1"
+    let recent = lg.recent()
+    assert recent.len() == 3
+    assert recent[0].seq == 2 && recent[0].payload == "i1"
+    assert recent[2].seq == 4 && recent[2].payload == "e1"
     lg.set_level("error")
     assert lg.min_level is .Error
 }

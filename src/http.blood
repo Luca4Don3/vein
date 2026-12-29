@@ -120,15 +120,27 @@ pub fn parse_http_request(buf: [u8]) -> HttpResult {
         out.push_byte(' ')
         out.push_str("HTTP/1.1")
         out.push_bytes([13, 10])
+        let host = parsed.0.clone()
+        let port = parsed.1
+        let authority = if host.contains(":") {
+            if port == 80 { "[${host}]" } else { "[${host}]:${port}" }
+        } else if port == 80 {
+            host
+        } else {
+            "${host}:${port}"
+        }
         let headers = bytes_text(head[(first_crlf + 2)..])
         for line in headers.lines() {
             let t = line.trim()
             if t.len() == 0 { continue }
             if starts_with_ignore_ascii(t, "proxy-authorization:") || starts_with_ignore_ascii(t, "proxy-connection:") { continue }
+            if starts_with_ignore_ascii(t, "host:") || starts_with_ignore_ascii(t, "connection:") { continue }
             out.push_str(t)
             out.push_str("\r\n")
         }
-        out.push_str("Connection: close\r\n\r\n")
+        out.push_str("Host: ")
+        out.push_str(authority)
+        out.push_str("\r\nConnection: close\r\n\r\n")
         .Ok(HttpRequest {
             kind: .Forward,
             host: parsed.0,
@@ -238,6 +250,17 @@ test "plain forward request is rewritten to origin form" {
     let text = std.bytes.to_str(req.rewritten)?
     assert text.starts_with("GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\n")
     assert text.ends_with("Connection: close\r\n\r\n")
+}
+
+test "forward rewrites Host and drops client Connection" {
+    let raw = std.bytes.of_str("GET http://example.com:8080/x HTTP/1.1\r\nHost: wrong.test\r\nConnection: keep-alive\r\nX-A: 1\r\n\r\n")
+    let r = parse_http_request(raw)
+    let .Ok(req) = r else { assert false; return }
+    let text = std.bytes.to_str(req.rewritten)?
+    assert text.contains("Host: example.com:8080\r\n")
+    assert !text.contains("wrong.test")
+    assert !text.contains("keep-alive")
+    assert text.contains("X-A: 1\r\n")
 }
 
 test "authority parsing handles ports and brackets" {

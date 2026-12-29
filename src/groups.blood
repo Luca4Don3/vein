@@ -71,6 +71,7 @@ pub struct ProxyGroup {
     pub tolerance_ms: u64
     pub url: str
     pub interval_s: u64
+    pub last_test_ms: u64
 }
 
 @derive(Copy)
@@ -162,6 +163,7 @@ pub fn build_proxy_manager(cfgs: Vec<ProxyGroupCfg>, outbounds: Vec<Outbound>, m
             tolerance_ms: c.tolerance_ms,
             url: c.url.trim().clone(),
             interval_s: c.interval_s,
+            last_test_ms: 0,
         })
         order.push(c.name.clone())
     }
@@ -190,6 +192,23 @@ pub fn build_proxy_manager(cfgs: Vec<ProxyGroupCfg>, outbounds: Vec<Outbound>, m
         mode: mode,
         global_target: global_target,
     }
+}
+
+/// True when a URL-test/fallback group is due for its next URL probe.
+pub fn ProxyGroup.test_due(g: ProxyGroup, now: u64) -> bool {
+    if g.url.len() == 0 || g.interval_s == 0 {
+        return false
+    }
+    if !(g.kind is .UrlTest | .Fallback) {
+        return false
+    }
+    if g.last_test_ms == 0 {
+        return true
+    }
+    if now < g.last_test_ms {
+        return false
+    }
+    now - g.last_test_ms >= g.interval_s * 1000
 }
 
 pub fn ProxyManager.is_alive(pm: ProxyManager, name: str) -> bool {
@@ -394,4 +413,21 @@ test "load-balance consistent-hashing wraps without overflow" {
     let b1 = pm.resolve("CH", "another-domain-check.org", outs)
     let b2 = pm.resolve("CH", "another-domain-check.org", outs)
     assert b1.0.name == b2.0.name
+}
+
+test "url-test group scheduling respects interval and url" {
+    let cfgs: Vec<ProxyGroupCfg> = [
+        ProxyGroupCfg { name: "Auto", kind: "url-test", proxies: ["direct"], url: "http://example.com/", interval_s: 300 },
+        ProxyGroupCfg { name: "NoUrl", kind: "url-test", proxies: ["direct"], interval_s: 300 },
+    ]
+    let pm = build_proxy_manager(cfgs, build_outbounds([]), "rule")?
+    let held = pm.groups.remove("Auto")
+    let .Some(g) = held else { assert false; return }
+    assert g.test_due(1000)
+    g.last_test_ms = 1000
+    assert !g.test_due(1000 + 299_999)
+    assert g.test_due(1000 + 300_000)
+    let held2 = pm.groups.remove("NoUrl")
+    let .Some(g2) = held2 else { assert false; return }
+    assert !g2.test_due(1000)
 }

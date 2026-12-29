@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
+/// Upper bound for one API request body (PUT /configs, PATCH /configs, ...).
+pub const API_BODY_MAX: u64 = 1 << 20
+
 @derive(std.Json)
 pub struct ConfigPatchReq {
     pub mode: str = ""
@@ -138,22 +141,65 @@ priv fn stats_json(srv: Server) -> str {
     out.into_str_lossy()
 }
 
-priv fn configs_json(srv: Server) -> str {
-    let mixed_port: u16 = 0
+priv fn inbound_port(srv: Server, kind: str) -> u16 {
     for ib in srv.cfg.inbounds {
-        if ascii_lower(ib.kind.trim()) == "mixed" {
-            mixed_port = ib.port
-            break
+        if ascii_lower(ib.kind.trim()) == kind {
+            return ib.port
         }
     }
-    let out = std.bytes.Bytes.with_capacity(256)
+    0
+}
+
+priv fn has_lan_listener(srv: Server) -> bool {
+    for ib in srv.cfg.inbounds {
+        if parse_ip(ib.listen.trim()) is .Some(ip) {
+            if !is_loopback_ip(ip) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_ipv6_listener(srv: Server) -> bool {
+    for ib in srv.cfg.inbounds {
+        if parse_ip(ib.listen.trim()) is .Some(ip) {
+            if ip is .V6(_) {
+                return true
+            }
+        }
+    }
+    if srv.cfg.dns.port > 0 {
+        if parse_ip(srv.cfg.dns.listen.trim()) is .Some(ip) {
+            if ip is .V6(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn configs_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
     out.push_str("{\"mode\":")
     json_escape(mut out, srv.pm.mode.name())
     out.push_str(",\"log-level\":")
     json_escape(mut out, srv.cfg.log_level)
     out.push_str(",\"mixed-port\":")
-    out.push_u64(mixed_port.to_u64())
-    out.push_str(",\"allow-lan\":true,\"ipv6\":true}")
+    out.push_u64(inbound_port(srv, "mixed").to_u64())
+    out.push_str(",\"port\":")
+    out.push_u64(inbound_port(srv, "http").to_u64())
+    out.push_str(",\"socks-port\":")
+    out.push_u64(inbound_port(srv, "socks5").to_u64())
+    out.push_str(",\"redir-port\":")
+    out.push_u64(inbound_port(srv, "redirect").to_u64())
+    out.push_str(",\"tproxy-port\":")
+    out.push_u64(inbound_port(srv, "tproxy").to_u64())
+    out.push_str(",\"allow-lan\":")
+    out.push_str(if has_lan_listener(srv) { "true" } else { "false" })
+    out.push_str(",\"ipv6\":")
+    out.push_str(if has_ipv6_listener(srv) { "true" } else { "false" })
+    out.push_byte('}')
     out.into_str_lossy()
 }
 
@@ -445,7 +491,7 @@ priv fn logs_json(srv: Server) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"logs\":[")
     let first = true
-    for e in srv.logger.entries {
+    for e in srv.logger.recent() {
         if !first { out.push_byte(',') }
         out.push_str(log_entry_json(e))
         first = false
@@ -498,7 +544,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             }
             let min_rank = s.ws_log_level.rank()
             let seq_from = s.ws_log_seq
-            for e in srv.logger.entries {
+            for e in srv.logger.recent() {
                 if e.seq >= seq_from && e.level.rank() >= min_rank {
                     ws_encode_text(log_entry_json(e), mut s.to_client)
                 }
@@ -841,4 +887,11 @@ test "json_escape escapes control characters" {
     let out = std.bytes.Bytes.with_capacity(32)
     json_escape(mut out, raw.into_str_lossy())
     assert out.into_str_lossy() == "\"a\\u0001b\""
+}
+
+test "content_length reads the request body size" {
+    let raw = std.bytes.of_str("PATCH /configs HTTP/1.1\r\nContent-Length: 42\r\n\r\n")
+    assert content_length(raw) == 42
+    let none = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
+    assert content_length(none) == 0
 }

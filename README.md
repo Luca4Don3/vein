@@ -196,7 +196,9 @@ the first non-direct outbound). `direct` bypasses the rule list.
 optional `strategy` (`round-robin` or `consistent-hashing`) and
 `tolerance_ms`. Groups are resolved recursively (cycle-protected); a
 `select` group starts on its first member and is switchable through
-`PUT /proxies/:name`.
+`PUT /proxies/:name`. `url-test` and `fallback` groups with both `url` and
+`interval` (seconds) schedule end-to-end HTTP probes for every member; without
+`url` they fall back to the global TCP health probes.
 
 `rule_providers` maps a name to a local file with `behavior` `domain`,
 `ipcidr`, or `classical`. Remote providers and subscription URLs are not

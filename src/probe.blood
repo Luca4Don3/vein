@@ -622,6 +622,30 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             }
         }
     }
+    // URL-test/fallback groups probe every member through the group URL on
+    // their own interval, so selection reflects end-to-end latency rather than
+    // a bare TCP handshake.
+    let group_names = srv.pm.group_order.clone()
+    for gname in group_names {
+        let held = srv.pm.groups.remove(gname)
+        let .Some(g) = held else { continue }
+        let due = g.test_due(now)
+        let members = g.proxies.clone()
+        let url = g.url.clone()
+        if due {
+            g.last_test_ms = now
+        }
+        srv.pm.groups.insert(gname.clone(), g)
+        if due {
+            for member in members {
+                let resolved = srv.pm.resolve(member, url.clone(), srv.outbounds)
+                let ob = resolved.0
+                if !(ob.kind is .Reject) {
+                    let _ = start_probe(mut srv, mut poll, ob, url.clone(), srv.cfg.timeouts.connect_ms, 0)
+                }
+            }
+        }
+    }
 }
 
 test "parse_probe_http_url parses host, port and path" {
