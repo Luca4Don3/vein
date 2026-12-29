@@ -308,6 +308,7 @@ src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
 src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
 src/tls_http.blood      blocking HTTPS client for control-plane provider fetches
+src/trojan.blood        SHA-224 + Trojan CONNECT request header codec
 src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
 src/dns_wire.blood      DNS message parse/build/AAAA/cache-id helpers

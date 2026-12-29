@@ -25,7 +25,7 @@ private free functions.
 - `main.blood` CLI/config load/run.
 - `src/engine*.blood` event loop, sessions and protocol state machines.
 - `src/{http,socks5,dns_*,sniff,ws}.blood` wire codecs.
-- `src/{ss,vless,udp_relay,groups,probe}.blood` outbounds, UDP relay, groups, health probes.
+- `src/{ss,vless,trojan,udp_relay,groups,probe}.blood` outbounds/codecs, UDP relay, groups, health probes.
 - `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
 - `src/tui.blood` terminal-only controller client (`vein --tui`; no GUI).
 - `src/{rules,config,transparent,net_io,route,util}.blood` support.

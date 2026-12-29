@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// SHA-224 (FIPS 180-4), needed by Trojan's password-derived authentication header.
+pub fn sha224(data: [u8]) -> [u8; 28] {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h: [u32; 8] = [
+        0xc1059ed8u32, 0x367cd507u32, 0x3070dd17u32, 0xf70e5939u32,
+        0xffc00b31u32, 0x68581511u32, 0x64f98fa7u32, 0xbefa4fa4u32,
+    ]
+
+    let padded = std.bytes.Bytes.with_capacity(data.len() + 72)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    while padded.len() % 64 != 56 {
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(data.len() * 8u64)
+
+    let blocks = padded.len() / 64
+    for b in 0..blocks {
+        let w: [u32; 64] = [0u32; 64]
+        for i in 0..16 {
+            let off = b * 64 + i * 4
+            let v = padded.view_of()
+            w[i] = (v[off].to_u32() << 24) | (v[off + 1].to_u32() << 16) | (v[off + 2].to_u32() << 8) | v[off + 3].to_u32()
+        }
+        for i in 16..64 {
+            let s0 = std.u32.rotate_right(w[i - 15], 7u32) ^ std.u32.rotate_right(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+            let s1 = std.u32.rotate_right(w[i - 2], 17u32) ^ std.u32.rotate_right(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+            w[i] = std.u32.wrapping_add(std.u32.wrapping_add(w[i - 16], s0), std.u32.wrapping_add(w[i - 7], s1))
+        }
+        let a = h[0]
+        let bb = h[1]
+        let c = h[2]
+        let d = h[3]
+        let e = h[4]
+        let f = h[5]
+        let g = h[6]
+        let hh = h[7]
+        for i in 0..64 {
+            let s1 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+            let ch = (e & f) ^ ((0xffff_ffffu32 ^ e) & g)
+            let t1 = std.u32.wrapping_add(std.u32.wrapping_add(std.u32.wrapping_add(hh, s1), ch), std.u32.wrapping_add(k[i], w[i]))
+            let s0 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+            let maj = (a & bb) ^ (a & c) ^ (bb & c)
+            let t2 = std.u32.wrapping_add(s0, maj)
+            hh = g
+            g = f
+            f = e
+            e = std.u32.wrapping_add(d, t1)
+            d = c
+            c = bb
+            bb = a
+            a = std.u32.wrapping_add(t1, t2)
+        }
+        h[0] = std.u32.wrapping_add(h[0], a)
+        h[1] = std.u32.wrapping_add(h[1], bb)
+        h[2] = std.u32.wrapping_add(h[2], c)
+        h[3] = std.u32.wrapping_add(h[3], d)
+        h[4] = std.u32.wrapping_add(h[4], e)
+        h[5] = std.u32.wrapping_add(h[5], f)
+        h[6] = std.u32.wrapping_add(h[6], g)
+        h[7] = std.u32.wrapping_add(h[7], hh)
+    }
+
+    let out = [0u8; 28]
+    for i in 0..7 {
+        out[i * 4] = (h[i] >> 24u32).to_u8()
+        out[i * 4 + 1] = ((h[i] >> 16u32) & 255u32).to_u8()
+        out[i * 4 + 2] = ((h[i] >> 8u32) & 255u32).to_u8()
+        out[i * 4 + 3] = (h[i] & 255u32).to_u8()
+    }
+    out
+}
+
+priv fn hex_char(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+/// Lowercase hex encoding, mostly useful for tests/diagnostics.
+pub fn hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_byte(hex_char(bytes[i] >> 4u8))
+        out.push_byte(hex_char(bytes[i] & 15u8))
+    }
+    out.into_str_lossy()
+}
+
+/// Build a Trojan CONNECT request: SHA224(hex(pass)) CRLF CMD=1 SOCKS5-addr CRLF payload.
+pub fn trojan_request(pass: str, host: str, port: u16, payload: [u8]) -> Vec<u8> {
+    let digest = sha224(std.bytes.of_str(pass))
+    let addr = ss_encode_addr(host, port)
+    let out = std.bytes.Bytes.with_capacity(56 + addr.len() + payload.len() + 8)
+    for i in 0..28 {
+        out.push_byte(hex_char(digest[i] >> 4u8))
+        out.push_byte(hex_char(digest[i] & 15u8))
+    }
+    out.push_str("\r\n")
+    out.push_byte(1u8)
+    out.push_bytes(addr.view_of())
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+test "sha224 standard vectors" {
+    assert hex_lower(sha224([])) == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+    assert hex_lower(sha224(std.bytes.of_str("abc"))) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    assert hex_lower(sha224(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) == "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+}
+
+test "trojan request carries sha224 auth and socks5 address" {
+    let pass = "test-pass"
+    let req = trojan_request(pass, "example.com", 443, std.bytes.of_str("hello"))
+    assert req.len() == 56 + 2 + 1 + 1 + 1 + 11 + 2 + 2 + 5
+    assert bytes_text(req[0..56]) == hex_lower(sha224(std.bytes.of_str(pass)))
+    assert req[56] == 13 && req[57] == 10
+    assert req[58] == 1
+    assert req[59] == 3 && req[60] == 11
+    assert req[72] == 1 && req[73] == 187
+    assert req[74] == 13 && req[75] == 10
+    assert bytes_text(req[76..]) == "hello"
+}
