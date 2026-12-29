@@ -66,7 +66,7 @@ pub fn parse_cidr(raw_text: str) -> Cidr fails { std.Malformed } {
     let text = raw_text.trim()
     let slash = try { text.find("/")? } catch { std.NotFound { .. } => text.len() }
     let ip_text = if slash == text.len() { text.clone() } else { text[0..slash].clone() }
-    let bits_text = if slash == text.len() { "".clone() } else { text[(slash + 1)..].clone() }
+    let bits_text = if slash == text.len() { "" } else { text[(slash + 1)..].clone() }
     let v4: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(ip_text)?) } catch { std.Malformed { .. } => .None }
     if v4 is .Some(ip) {
         let bits = if bits_text.len() == 0 { 32 } else {
@@ -119,16 +119,99 @@ pub fn parse_cidr_lines(text: str) -> Vec<Cidr> fails { std.Malformed } {
     out
 }
 
+/// Parse a single port (`443`) or inclusive range (`8000-8999`).
+pub fn parse_port_range(text: str) -> Option<(u16, u16)> {
+    let s = text.trim()
+    let dash = try { s.find("-")? } catch { std.NotFound { .. } => s.len() }
+    if dash == s.len() {
+        let .Some(p) = parse_port(s) else { return .None }
+        .Some((p, p))
+    } else {
+        let .Some(lo) = parse_port(s[0..dash].trim()) else { return .None }
+        let .Some(hi) = parse_port(s[(dash + 1)..].trim()) else { return .None }
+        if lo > hi { .None } else { .Some((lo, hi)) }
+    }
+}
+
+/// Match a domain against a Mihomo-style wildcard pattern:
+/// - `+.example.com` matches `example.com` and any subdomain
+/// - `.example.com` matches any subdomain of `example.com`
+/// - `*` matches any characters within a single label (no `.`)
+/// - `**` matches any characters including `.`
+/// - `?` matches any single non-`.` character
+pub fn wildcard_match(host: str, pattern: str) -> bool {
+    if host.len() == 0 || pattern.len() == 0 {
+        return false
+    }
+    if pattern.starts_with("+.") {
+        return suffix_match(host, pattern[2..])
+    }
+    if pattern.starts_with(".") {
+        let suf = pattern[1..]
+        return host.len() > suf.len() && host.ends_with(suf) && host.byte(host.len() - suf.len() - 1) == '.'
+    }
+    glob_match(host, 0, pattern, 0)
+}
+
+priv fn glob_match(h: str, hi: u64, p: str, pi: u64) -> bool {
+    let hlen = h.len()
+    let plen = p.len()
+    let i = hi
+    let j = pi
+    while j < plen {
+        let pc = p.byte(j)
+        if pc == '*' {
+            let multi = j + 1 < plen && p.byte(j + 1) == '*'
+            let next_j = if multi { j + 2 } else { j + 1 }
+            if next_j == plen {
+                if multi {
+                    return true
+                }
+                let k = i
+                while k < hlen {
+                    if h.byte(k) == '.' { return false }
+                    k += 1
+                }
+                return true
+            }
+            let k = i
+            loop {
+                if glob_match(h, k, p, next_j) {
+                    return true
+                }
+                if k >= hlen { return false }
+                if !multi && h.byte(k) == '.' { return false }
+                k += 1
+            }
+        } else if pc == '?' {
+            if i >= hlen || h.byte(i) == '.' { return false }
+            i += 1
+            j += 1
+        } else {
+            if i >= hlen || h.byte(i) != pc { return false }
+            i += 1
+            j += 1
+        }
+    }
+    i == hlen
+}
+
 /// The rule types Vein understands.
 @derive(Copy)
 pub enum RuleKind {
     Domain
     DomainSuffix
     DomainKeyword
+    DomainWildcard
     IpCidr
     SrcIpCidr
     GeoIp
     Port
+    SrcPort
+    InName
+    InType
+    Network
+    RuleSetRef
     CatchAll
 }
 
@@ -137,10 +220,16 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .Domain => "DOMAIN",
         .DomainSuffix => "DOMAIN-SUFFIX",
         .DomainKeyword => "DOMAIN-KEYWORD",
+        .DomainWildcard => "DOMAIN-WILDCARD",
         .IpCidr => "IP-CIDR",
         .SrcIpCidr => "SRC-IP-CIDR",
         .GeoIp => "GEOIP",
         .Port => "DST-PORT",
+        .SrcPort => "SRC-PORT",
+        .InName => "IN-NAME",
+        .InType => "IN-TYPE",
+        .Network => "NETWORK",
+        .RuleSetRef => "RULE-SET",
         .CatchAll => "MATCH",
     }
 }
@@ -152,13 +241,164 @@ pub struct Rule {
     pub outbound: str
     pub cidr: Cidr
     pub port: u16
+    pub port_end: u16
     pub no_resolve: bool
 }
 
-/// Rules plus GEOIP tables, evaluated in order.
+@derive(Copy)
+pub struct V4Range {
+    pub start: u32
+    pub end: u32
+}
+
+/// Sorted, merged IPv4 interval set (O(log N) lookup) plus IPv6 CIDR list.
+pub struct IpSet {
+    pub v4: Vec<V4Range>
+    pub v6: Vec<Cidr>
+}
+
+pub fn IpSet.empty() -> IpSet {
+    IpSet { v4: [], v6: [] }
+}
+
+priv fn v4_range_of(c: Cidr) -> V4Range {
+    let b = c.bits.to_u64()
+    if b == 0 {
+        return V4Range { start: 0u32, end: 0xffff_ffffu32 }
+    }
+    let host_bits = 32 - b
+    let host_mask = (1u64 << host_bits) - 1
+    let net_mask = host_mask ^ 0xffff_ffffu64
+    let start = (c.hi & net_mask).to_u32()
+    let end = (start.to_u64() | host_mask).to_u32()
+    V4Range { start: start, end: end }
+}
+
+priv fn v4_less(a: V4Range, b: V4Range) -> bool {
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+priv fn v4_sift_down(mut a: Vec<V4Range>, root_in: u64, n: u64) {
+    let root = root_in
+    loop {
+        let left = root * 2 + 1
+        if left >= n { break }
+        let largest = if v4_less(a[root], a[left]) { left } else { root }
+        let right = left + 1
+        if right < n && v4_less(a[largest], a[right]) {
+            largest = right
+        }
+        if largest == root { break }
+        let tmp = a[root]
+        a[root] = a[largest]
+        a[largest] = tmp
+        root = largest
+    }
+}
+
+priv fn sort_v4_ranges(mut a: Vec<V4Range>) {
+    let n = a.len()
+    if n < 2 { return }
+    let i = n / 2
+    while i > 0 {
+        i -= 1
+        v4_sift_down(mut a, i, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = a[0]
+        a[0] = a[end]
+        a[end] = tmp
+        v4_sift_down(mut a, 0, end)
+    }
+}
+
+pub fn IpSet.from_cidrs(cidrs: Vec<Cidr>) -> IpSet {
+    let raw_v4: Vec<V4Range> = []
+    let v6: Vec<Cidr> = []
+    for c in cidrs {
+        if c.v6 {
+            v6.push(c)
+        } else {
+            raw_v4.push(v4_range_of(c))
+        }
+    }
+    sort_v4_ranges(mut raw_v4)
+    let merged: Vec<V4Range> = []
+    for r in raw_v4 {
+        if merged.len() == 0 {
+            merged.push(r)
+        } else {
+            let last_idx = merged.len() - 1
+            let cur = merged[last_idx]
+            if r.start.to_u64() <= cur.end.to_u64() + 1 {
+                if r.end > cur.end {
+                    merged[last_idx] = V4Range { start: cur.start, end: r.end }
+                }
+            } else {
+                merged.push(r)
+            }
+        }
+    }
+    IpSet { v4: merged, v6: v6 }
+}
+
+pub fn IpSet.contains(s: IpSet, ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let n = s.v4.len()
+            if n == 0 { return false }
+            let target = v4.bits()
+            let lo: u64 = 0
+            let hi: u64 = n
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if s.v4[mid].start <= target {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo == 0 { return false }
+            target <= s.v4[lo - 1].end
+        },
+        .V6(_) => {
+            for c in s.v6 {
+                if c.contains(ip) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Compiled data for an external Mihomo-style rule provider.
+pub struct RuleProviderData {
+    pub behavior: str
+    pub domains: Vec<str>
+    pub ip_set: IpSet
+    pub rules: Vec<Rule>
+}
+
+/// All attributes of a flow evaluated against routing rules.
+pub struct MatchContext {
+    pub host: str
+    pub dest_ip: Option<std.sys.IpAddr>
+    pub src_ip: Option<std.sys.IpAddr>
+    pub port: u16
+    pub src_port: u16
+    pub in_name: str
+    pub in_type: str
+    pub network: str
+}
+
+/// Rules plus GEOIP and rule-provider tables, evaluated in order.
 pub struct RuleSet {
     pub rules: Vec<Rule>
-    pub geo: Map<str, Vec<Cidr>>
+    pub geo: Map<str, IpSet>
+    pub providers: Map<str, RuleProviderData>
     pub fallback: str
 }
 
@@ -177,7 +417,7 @@ pub struct RuleSource {
     pub no_resolve: bool = false
 }
 
-priv fn suffix_match(host: str, suffix: str) -> bool {
+pub fn suffix_match(host: str, suffix: str) -> bool {
     if suffix.len() == 0 {
         return false
     }
@@ -191,91 +431,222 @@ priv fn suffix_match(host: str, suffix: str) -> bool {
     }
 }
 
-priv fn rule_hits(rs: RuleSet, r: Rule, host: str, dest_ip: Option<std.sys.IpAddr>, src_ip: Option<std.sys.IpAddr>, port: u16) -> bool {
+priv fn provider_hits(rs: RuleSet, name: str, ctx: MatchContext) -> bool {
+    let .Some(prov) = rs.providers.get_view(name) else { return false }
+    if prov.behavior == "domain" {
+        if ctx.host.len() == 0 { return false }
+        for d in prov.domains {
+            if wildcard_match(ctx.host, d) {
+                return true
+            }
+        }
+        false
+    } else if prov.behavior == "ipcidr" {
+        let .Some(ip) = ctx.dest_ip else { return false }
+        prov.ip_set.contains(ip)
+    } else {
+        for r in prov.rules {
+            if rule_hits(rs, r, ctx) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
     match r.kind {
-        .Domain => host.len() > 0 && host == r.value,
-        .DomainSuffix => host.len() > 0 && suffix_match(host, r.value),
-        .DomainKeyword => host.len() > 0 && r.value.len() > 0 && host.contains(r.value),
-        .IpCidr => if dest_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
-        .SrcIpCidr => if src_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
+        .Domain => ctx.host.len() > 0 && ctx.host == r.value,
+        .DomainSuffix => ctx.host.len() > 0 && suffix_match(ctx.host, r.value),
+        .DomainKeyword => ctx.host.len() > 0 && r.value.len() > 0 && ctx.host.contains(r.value),
+        .DomainWildcard => ctx.host.len() > 0 && wildcard_match(ctx.host, r.value),
+        .IpCidr => if ctx.dest_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
+        .SrcIpCidr => if ctx.src_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
         .GeoIp => {
-            if dest_ip is .Some(ip) {
-                if rs.geo.get_view(r.value) is .Some(nets) {
-                    for n in nets {
-                        if n.contains(ip) {
-                            return true
-                        }
-                    }
+            if ctx.dest_ip is .Some(ip) {
+                if rs.geo.get_view(r.value) is .Some(set) {
+                    set.contains(ip)
+                } else {
+                    false
                 }
-                false
             } else {
                 false
             }
         },
-        .Port => port == r.port,
+        .Port => ctx.port >= r.port && ctx.port <= r.port_end,
+        .SrcPort => ctx.src_port > 0 && ctx.src_port >= r.port && ctx.src_port <= r.port_end,
+        .InName => ctx.in_name.len() > 0 && ascii_lower(ctx.in_name) == r.value,
+        .InType => ctx.in_type.len() > 0 && ascii_lower(ctx.in_type) == r.value,
+        .Network => ctx.network.len() > 0 && ascii_lower(ctx.network) == r.value,
+        .RuleSetRef => provider_hits(rs, r.value, ctx),
         .CatchAll => true,
     }
 }
 
-/// Pick the first matching rule; `fallback` wins when none match.
-pub fn decide(rs: RuleSet, host: str, dest_ip: Option<std.sys.IpAddr>, src_ip: Option<std.sys.IpAddr>, port: u16) -> Decision {
+/// Pick the first matching rule for a full `MatchContext`; `fallback` wins when none match.
+pub fn decide_ctx(rs: RuleSet, ctx: MatchContext) -> Decision {
     let n = rs.rules.len()
     for i in 0..n {
         let r = rs.rules[i]
-        if rule_hits(rs, r, host, dest_ip, src_ip, port) {
-            let matched = if r.kind is .CatchAll { "MATCH".clone() } else { "${r.kind.name()},${r.value}" }
+        if rule_hits(rs, r, ctx) {
+            let matched = if r.kind is .CatchAll { "MATCH" } else { "${r.kind.name()},${r.value}" }
             return Decision { outbound: r.outbound.clone(), matched: matched }
         }
     }
-    Decision { outbound: rs.fallback.clone(), matched: "FALLBACK".clone() }
+    Decision { outbound: rs.fallback.clone(), matched: "FALLBACK" }
+}
+
+/// Convenience wrapper for deciding on host/IP/src/port.
+priv fn decide(rs: RuleSet, host: str, dest_ip: Option<std.sys.IpAddr>, src_ip: Option<std.sys.IpAddr>, port: u16) -> Decision {
+    decide_ctx(rs, MatchContext {
+        host: host.clone(),
+        dest_ip: dest_ip,
+        src_ip: src_ip,
+        port: port,
+        src_port: 0,
+        in_name: "",
+        in_type: "",
+        network: "tcp",
+    })
+}
+
+priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, allow_ruleset: bool) -> Rule fails { ConfigError } {
+    let norm = ascii_lower(src.kind.trim().replace("-", "_"))
+    let value = ascii_lower(src.value.trim())
+    let r = Rule {
+        kind: .CatchAll,
+        value: value.clone(),
+        outbound: src.outbound.clone(),
+        cidr: Cidr { v6: false, bits: 0, hi: 0, lo: 0 },
+        port: 0,
+        port_end: 0,
+        no_resolve: src.no_resolve,
+    }
+    if norm == "domain" {
+        r.kind = .Domain
+    } else if norm == "domain_suffix" {
+        r.kind = .DomainSuffix
+    } else if norm == "domain_keyword" {
+        r.kind = .DomainKeyword
+    } else if norm == "domain_wildcard" {
+        r.kind = .DomainWildcard
+    } else if norm == "ip_cidr" || norm == "ip_cidr6" {
+        r.kind = .IpCidr
+        r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad IP-CIDR: $value" } }
+    } else if norm == "src_ip_cidr" {
+        r.kind = .SrcIpCidr
+        r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad SRC-IP-CIDR: $value" } }
+    } else if norm == "geoip" {
+        r.kind = .GeoIp
+        if !geo.contains(value) {
+            fail ConfigError { msg: "GEOIP table not loaded: $value" }
+        }
+    } else if norm == "port" || norm == "dst_port" {
+        r.kind = .Port
+        let .Some(range) = parse_port_range(value) else { fail ConfigError { msg: "bad DST-PORT: $value" } }
+        r.port = range.0
+        r.port_end = range.1
+    } else if norm == "src_port" {
+        r.kind = .SrcPort
+        let .Some(range) = parse_port_range(value) else { fail ConfigError { msg: "bad SRC-PORT: $value" } }
+        r.port = range.0
+        r.port_end = range.1
+    } else if norm == "in_name" {
+        r.kind = .InName
+    } else if norm == "in_type" {
+        r.kind = .InType
+    } else if norm == "network" {
+        if value != "tcp" && value != "udp" {
+            fail ConfigError { msg: "bad NETWORK: $value" }
+        }
+        r.kind = .Network
+    } else if norm == "rule_set" {
+        if !allow_ruleset {
+            fail ConfigError { msg: "nested RULE-SET is not supported: $value" }
+        }
+        r.kind = .RuleSetRef
+        if !providers.contains(value) {
+            fail ConfigError { msg: "RULE-SET provider not loaded: $value" }
+        }
+    } else if norm == "match" {
+        r.kind = .CatchAll
+    } else {
+        fail ConfigError { msg: "unknown rule kind: ${src.kind}" }
+    }
+    r
+}
+
+/// Parse a rule provider text file (`domain`, `ipcidr`, or `classical`).
+pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>>) -> RuleProviderData fails { ConfigError } {
+    let behavior = ascii_lower(behavior_raw.trim())
+    if behavior == "domain" {
+        let domains: Vec<str> = []
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() == 0 || t.starts_with("#") { continue }
+            let clean = if t.starts_with("- ") { t[2..].trim() } else { t }
+            let unquoted = clean.replace("'", "").replace("\"", "")
+            if unquoted.len() > 0 && unquoted != "payload:" {
+                domains.push(ascii_lower(unquoted))
+            }
+        }
+        RuleProviderData { behavior: "domain", domains: domains, ip_set: IpSet.empty(), rules: [] }
+    } else if behavior == "ipcidr" {
+        let cidrs: Vec<Cidr> = []
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() == 0 || t.starts_with("#") || t == "payload:" { continue }
+            let clean = if t.starts_with("- ") { t[2..].trim() } else { t }
+            let unquoted = clean.replace("'", "").replace("\"", "")
+            if unquoted.len() == 0 { continue }
+            let c = try { parse_cidr(unquoted)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad provider CIDR: $unquoted" } }
+            cidrs.push(c)
+        }
+        RuleProviderData { behavior: "ipcidr", domains: [], ip_set: IpSet.from_cidrs(cidrs), rules: [] }
+    } else if behavior == "classical" {
+        let rules: Vec<Rule> = []
+        let empty_prov: Map<str, RuleProviderData> = Map.new()
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() == 0 || t.starts_with("#") || t == "payload:" { continue }
+            let clean = if t.starts_with("- ") { t[2..].trim() } else { t }
+            let unquoted = clean.replace("'", "").replace("\"", "")
+            let parts = unquoted.split(",")
+            if parts.len() < 2 { continue }
+            let src = RuleSource {
+                kind: parts[0].trim(),
+                value: parts[1].trim(),
+                outbound: "",
+                no_resolve: parts.len() >= 3 && ascii_lower(parts[2].trim()) == "no-resolve",
+            }
+            rules.push(compile_one_rule(src, geo, empty_prov, false)?)
+        }
+        RuleProviderData { behavior: "classical", domains: [], ip_set: IpSet.empty(), rules: rules }
+    } else {
+        fail ConfigError { msg: "unsupported rule provider behavior: $behavior_raw" }
+    }
 }
 
 /// Compile JSON rule sources into the matcher used by the hot path.
-pub fn build_rules(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, fallback: str) -> RuleSet fails { ConfigError } {
+pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
     let rules: Vec<Rule> = []
     for src in sources {
-        let norm = ascii_lower(src.kind.trim().replace("-", "_"))
-        let value = ascii_lower(src.value.trim())
-        let r = Rule {
-            kind: .CatchAll,
-            value: value.clone(),
-            outbound: src.outbound.clone(),
-            cidr: Cidr { v6: false, bits: 0, hi: 0, lo: 0 },
-            port: 0,
-            no_resolve: src.no_resolve,
-        }
-        if norm == "domain" {
-            r.kind = .Domain
-        } else if norm == "domain_suffix" {
-            r.kind = .DomainSuffix
-        } else if norm == "domain_keyword" {
-            r.kind = .DomainKeyword
-        } else if norm == "ip_cidr" {
-            r.kind = .IpCidr
-            r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad IP-CIDR: $value" } }
-        } else if norm == "src_ip_cidr" {
-            r.kind = .SrcIpCidr
-            r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad SRC-IP-CIDR: $value" } }
-        } else if norm == "geoip" {
-            r.kind = .GeoIp
-            if !geo.contains(value) {
-                fail ConfigError { msg: "GEOIP table not loaded: $value" }
-            }
-        } else if norm == "port" || norm == "dst_port" {
-            r.kind = .Port
-            let p = parse_port(value) ?? 0
-            if p == 0 {
-                fail ConfigError { msg: "bad DST-PORT: $value" }
-            }
-            r.port = p
-        } else if norm == "match" {
-            r.kind = .CatchAll
-        } else {
-            fail ConfigError { msg: "unknown rule kind: ${src.kind}" }
-        }
-        rules.push(r)
+        rules.push(compile_one_rule(src, geo, providers, true)?)
     }
-    RuleSet { rules: rules, geo: geo, fallback: fallback.clone() }
+    let geo_sets: Map<str, IpSet> = Map.new()
+    for tag in geo.keys_view() {
+        if geo.get_view(tag) is .Some(cidrs) {
+            let copy: Vec<Cidr> = []
+            for c in cidrs { copy.push(c) }
+            geo_sets.insert(tag.clone(), IpSet.from_cidrs(copy))
+        }
+    }
+    RuleSet { rules: rules, geo: geo_sets, providers: providers, fallback: fallback.clone() }
+}
+
+/// Compile JSON rule sources without external rule providers.
+priv fn build_rules(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, fallback: str) -> RuleSet fails { ConfigError } {
+    build_rules_with_providers(sources, move geo, move Map.new(), fallback)?
 }
 
 test "cidr parsing and membership" {
@@ -335,4 +706,78 @@ test "ip, port and geoip rules" {
     assert d3.outbound == "reject"
     let d4 = decide(rs, "", .None, .None, 80)
     assert d4.outbound == "direct"
+}
+
+test "wildcard, port range, inbound, network and rule-set rules" {
+    assert wildcard_match("a.example.com", "*.example.com")
+    assert !wildcard_match("a.b.example.com", "*.example.com")
+    assert wildcard_match("a.b.example.com", "+.example.com")
+    assert wildcard_match("example.com", "+.example.com")
+    assert wildcard_match("foo-1.bar.com", "foo-?.bar.com")
+    assert wildcard_match("a.b.c.com", "**.c.com")
+
+    let provs = Map.new()
+    let dom_p = parse_rule_provider("domain", "# comment\n+.ads.example\n*.tracker.net\n", Map.new())?
+    provs.insert("ads", dom_p)
+    let cls_p = parse_rule_provider("classical", "DOMAIN-SUFFIX,corp.local\nDST-PORT,8000-8080\n", Map.new())?
+    provs.insert("corp", cls_p)
+
+    let sources: Vec<RuleSource> = [
+        RuleSource { kind: "rule_set", value: "ads", outbound: "reject" },
+        RuleSource { kind: "domain_wildcard", value: "*.dev.test", outbound: "proxy" },
+        RuleSource { kind: "src_port", value: "50000-50010", outbound: "proxy" },
+        RuleSource { kind: "in_name", value: "tproxy", outbound: "proxy" },
+        RuleSource { kind: "rule_set", value: "corp", outbound: "direct" },
+        RuleSource { kind: "match", value: "", outbound: "direct" },
+    ]
+    let rs = build_rules_with_providers(sources, move Map.new(), move provs, "direct")?
+
+    let d1 = decide_ctx(rs, MatchContext { host: "x.ads.example", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "socks5", network: "tcp" })
+    assert d1.outbound == "reject" && d1.matched == "RULE-SET,ads"
+    let d2 = decide_ctx(rs, MatchContext { host: "api.dev.test", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "http", network: "tcp" })
+    assert d2.outbound == "proxy" && d2.matched == "DOMAIN-WILDCARD,*.dev.test"
+    let d3 = decide_ctx(rs, MatchContext { host: "other.org", dest_ip: .None, src_ip: .None, port: 443, src_port: 50005, in_name: "mixed", in_type: "http", network: "tcp" })
+    assert d3.outbound == "proxy" && d3.matched == "SRC-PORT,50000-50010"
+    let d4 = decide_ctx(rs, MatchContext { host: "other.org", dest_ip: .None, src_ip: .None, port: 8050, src_port: 12345, in_name: "mixed", in_type: "http", network: "tcp" })
+    assert d4.outbound == "direct" && d4.matched == "RULE-SET,corp"
+}
+
+test "IpSet merges overlapping/adjacent CIDRs and searches in O(log N)" {
+    let cidrs: Vec<Cidr> = [
+        parse_cidr("10.0.1.0/24")?,
+        parse_cidr("10.0.0.0/24")?,
+        parse_cidr("10.0.0.128/25")?,
+        parse_cidr("192.168.1.5/32")?,
+        parse_cidr("2001:db8::/32")?,
+    ]
+    let set = IpSet.from_cidrs(cidrs)
+    assert set.v4.len() == 2
+    assert set.v6.len() == 1
+    assert set.contains(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    assert set.contains(.V4(std.sys.Ipv4Addr.parse("10.0.1.255")?))
+    assert !set.contains(.V4(std.sys.Ipv4Addr.parse("10.0.2.0")?))
+    assert set.contains(.V4(std.sys.Ipv4Addr.parse("192.168.1.5")?))
+    assert !set.contains(.V4(std.sys.Ipv4Addr.parse("192.168.1.6")?))
+    assert set.contains(.V6(std.sys.Ipv6Addr.parse("2001:db8:cafe::1")?))
+    assert !set.contains(.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?))
+
+    // /0 edge case
+    let all = IpSet.from_cidrs([parse_cidr("0.0.0.0/0")?])
+    assert all.v4.len() == 1
+    assert all.contains(.V4(std.sys.Ipv4Addr.parse("0.0.0.0")?))
+    assert all.contains(.V4(std.sys.Ipv4Addr.parse("255.255.255.255")?))
+
+    // Scale test: 2000 non-adjacent /24s (every other /24 inside 100.x.x.0/24)
+    let many: Vec<Cidr> = []
+    for i in 0..2000 {
+        let base: u64 = (100u64 << 24) + (i * 512)
+        many.push(Cidr { v6: false, bits: 24, hi: base, lo: 0 })
+    }
+    let big = IpSet.from_cidrs(many)
+    assert big.v4.len() == 2000
+    assert big.contains(.V4(std.sys.Ipv4Addr.from_bits((100u64 << 24).to_u32() + 42)))
+    assert !big.contains(.V4(std.sys.Ipv4Addr.from_bits((100u64 << 24).to_u32() + 256)))
+    let last_base = ((100u64 << 24) + (1999u64 * 512)).to_u32()
+    assert big.contains(.V4(std.sys.Ipv4Addr.from_bits(last_base + 255)))
+    assert !big.contains(.V4(std.sys.Ipv4Addr.from_bits(last_base + 256)))
 }

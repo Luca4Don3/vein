@@ -12,7 +12,7 @@ matches them against ordered routing rules, and forwards each flow to `direct`,
 upstreams is built in, so domain routing works without leaking every lookup to
 the same resolver.
 
-Status: pre-alpha, built and exercised with Blood `0.0.24` on Linux x86-64.
+Status: pre-alpha, built and exercised with Blood `0.0.25` on Linux (x86-64 / arm64).
 Blood itself is pre-alpha; treat Vein as an engineering prototype, not a
 hardened production proxy. Crypto and TLS in Blood are explicitly unaudited.
 Vein does not terminate TLS and does not use Blood's TLS stack: HTTPS is passed
@@ -24,8 +24,9 @@ through as opaque bytes.
   - `mixed`: detects SOCKS5 or HTTP on the first byte.
   - HTTP proxy: `CONNECT` tunnels and plain `http://` absolute-form forwarding
     (headers are rewritten to origin form; `Proxy-*` headers are stripped).
-  - SOCKS5: `CONNECT` for IPv4, IPv6 and domain targets; optional RFC 1929
-    user/pass authentication.
+  - SOCKS5: `CONNECT` and `UDP ASSOCIATE` (`CMD=3`, with Fake-IP reverse lookup
+    and `NETWORK=udp` rule matching) for IPv4, IPv6 and domain targets; optional
+    RFC 1929 user/pass authentication.
   - `redirect` / `tproxy`: Linux transparent listeners. `redirect` reads the
     original destination with `SO_ORIGINAL_DST`; `tproxy` creates an
     `IP_TRANSPARENT` listener and reads the original destination with
@@ -36,9 +37,24 @@ through as opaque bytes.
   - `socks5` upstream with optional user/pass; domains are passed to
     the proxy instead of being resolved locally.
   - `http` upstream using `CONNECT` with optional Basic authentication.
-- **Rules** (evaluated top to bottom, first match wins)
-  - `domain`, `domain_suffix`, `domain_keyword`
-  - `ip_cidr`, `src_ip_cidr`, `geoip`, `dst_port`
+  - `shadowsocks` (`ss`) AEAD & **Shadowsocks 2022 (BLAKE3)** upstream supporting
+    `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`,
+    `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, and
+    `2022-blake3-chacha20-poly1305` (using Blood `std.crypto` and `std.hash.blake3`).
+  - `vless` v0 TCP outbound (`uuid`, IPv4/IPv6/domain addressing, and response
+    addon header stripping).
+- **Proxy Groups & Routing Modes** (Mihomo-style)
+  - `mode`: `rule`, `global`, or `direct` (switchable live via `PATCH /configs`).
+  - `select`: manual proxy selector (switchable live via `PUT /proxies/:name`).
+  - `fallback`: ordered failover across healthy members.
+  - `load-balance`: `round-robin` or `consistent-hashing` across healthy members.
+  - `url-test`: lowest-latency selection with configurable `tolerance_ms`.
+  - Recursive group resolution with cycle protection and per-connection chain tracking.
+- **Rules & Rule Providers** (evaluated top to bottom, first match wins)
+  - `domain`, `domain_suffix`, `domain_keyword`, `domain_wildcard` (`*.`, `+.`, `**`, `?`)
+  - `ip_cidr` (`ip_cidr6`), `src_ip_cidr`, `geoip` (sorted/merged $O(\log N)$ IPv4 `IpSet` binary search)
+  - `dst_port` (`port`) and `src_port` (single port or `lo-hi` range)
+  - `in_name`, `in_type`, `network`, `rule_set` (external `domain`, `ipcidr`, `classical` rule-provider files)
   - `match` (catch-all)
 - **Sniffing**
   - TLS ClientHello SNI and HTTP `Host` are read for transparent connections.
@@ -46,16 +62,29 @@ through as opaque bytes.
     untouched stream.
   - DNS question names are parsed for the resolver and for diagnostics/tests.
 - **DNS**
-  - UDP listener with static `hosts`, ordered domain→upstream rules, response
-    cache, per-query timeout and `SERVFAIL` on upstream failure.
-  - Forwards A/AAAA/etc. queries unchanged; host answers are A records.
+  - UDP listener with static `hosts` (IPv4 A, IPv6 AAAA, and wildcard patterns),
+    ordered domain→upstream rules, response cache, per-query timeout and `SERVFAIL`
+    on upstream failure.
+  - **Fake-IP** (`fake_ip`, `fake_ip_range`, `fake_ip_filter`): allocates synthetic
+    IPv4 addresses from a configured CIDR (default `198.18.0.1/16`) and reverse-maps
+    them back to the original domain before routing and dialing.
   - TCP DNS is not implemented.
-- **Operations**
-  - JSON config with schema validation and clear startup errors.
-  - `GET /health` and `GET /stats` on a loopback HTTP API.
+- **Operations & Mihomo-compatible REST Controller**
+  - JSON **and Mihomo YAML** (`.yaml`/`.yml`) config support with schema validation
+    and clear startup errors (see [examples/mihomo.yaml](examples/mihomo.yaml) and
+    [examples/mihomo.json](examples/mihomo.json)).
+  - Loopback HTTP API with optional Bearer `api_secret` (or `?token=`) and CORS:
+    `GET /health`, `GET /stats`, `GET /version`, `GET/PATCH/PUT /configs`
+    (live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
+    `GET /proxies/:name/delay`, `GET /group`, `GET /rules`,
+    `GET /providers/rules`, `GET/DELETE /connections`, `DELETE /connections/:id`,
+    `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
+  - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
+    and `GET /memory` (1 Hz JSON push frames with Ping/Pong and Close handling).
+  - Non-blocking active TCP delay probing (periodic background sweep + on-demand
+    `/proxies/:name/delay`).
   - Per-session idle timeout, connect timeout, non-blocking relay, backpressure
-    and half-close handling; 1 MiB transfers were verified through direct and
-    chained proxies byte-for-byte.
+    and half-close handling; 1 MiB transfers verified byte-for-byte.
 
 ## Quick start
 
@@ -189,16 +218,24 @@ implemented; point system resolvers at the UDP listener only.
 
 ```text
 main.blood              CLI, config/geoip loading, poll setup, run
-src/config.blood        JSON schema, defaults, cross-reference validation
+src/config.blood        JSON/YAML schema, defaults, validation, external tables
+src/yaml.blood          Mihomo-compatible YAML config parser
 src/engine.blood        listener setup, event loop, accept, sessions, stats
-src/engine_events.blood client/upstream state machine, API, timeouts
-src/engine_proto.blood  handshake driving, routing, dial, SOCKS/HTTP upstream
-src/rules.blood         CIDR parsing, rule compilation and matching
-src/socks5.blood        SOCKS5 server/client codec and auth
+src/engine_events.blood client/upstream state machine, WS/API, timeouts
+src/engine_proto.blood  handshake driving, routing, dial, upstream protocols
+src/api.blood           Mihomo-compatible REST/WS controller & hot-reload
+src/ws.blood            RFC 6455 WebSocket handshake and frame codec
+src/groups.blood        proxy groups (select/fallback/load-balance/url-test)
+src/probe.blood         non-blocking active TCP delay prober
+src/ss.blood            Shadowsocks AEAD & Shadowsocks 2022 (BLAKE3) codec
+src/vless.blood         VLESS v0 TCP request encoder and response stripper
+src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
+src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
+src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
 src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
-src/dns_wire.blood      DNS message parse/build/cache-id helpers
-src/dns_server.blood    UDP split resolver, cache, upstream timeout
+src/dns_wire.blood      DNS message parse/build/AAAA/cache-id helpers
+src/dns_server.blood    UDP split resolver, Fake-IP pool, cache, timeout
 src/transparent.blood   original destination, peer address, IP_TRANSPARENT
 src/net_io.blood        non-blocking read/write/flush/watch helpers
 src/route.blood         outbound/kind/destination types

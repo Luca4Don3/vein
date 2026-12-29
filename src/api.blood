@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+@derive(std.Json)
+pub struct ConfigPatchReq {
+    pub mode: str = ""
+    pub log_level: str = ""
+}
+
+@derive(std.Json)
+pub struct ProxySelectReq {
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct ConfigReloadReq {
+    pub path: str = ""
+}
+
+priv fn json_escape(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decode a URL path segment (e.g. `My%20Proxy` -> `My Proxy`).
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push_byte((a << 4) | b)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Extract the `Content-Length` header value from raw HTTP headers, if present.
+pub fn content_length(buf: [u8]) -> u64 {
+    let text = bytes_text(buf)
+    for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "content-length:") {
+            let val = t[15..].trim()
+            return std.num.parse_u64(val) ?? 0
+        }
+    }
+    0
+}
+
+priv fn bearer_token(buf: [u8]) -> Option<str> {
+    let text = bytes_text(buf)
+    for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "authorization:") {
+            let val = t[14..].trim()
+            if starts_with_ignore_ascii(val, "bearer ") {
+                return .Some(val[7..].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn stats_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"mode\":")
+    json_escape(mut out, srv.pm.mode.name())
+    out.push_str(",\"accepted\":")
+    out.push_u64(srv.stats.accepted)
+    out.push_str(",\"active\":")
+    out.push_u64(srv.stats.active)
+    out.push_str(",\"sessions\":")
+    out.push_u64(srv.sessions.len())
+    out.push_str(",\"rejected\":")
+    out.push_u64(srv.stats.rejected)
+    out.push_str(",\"failed\":")
+    out.push_u64(srv.stats.failed)
+    out.push_str(",\"up_bytes\":")
+    out.push_u64(srv.stats.up_bytes)
+    out.push_str(",\"down_bytes\":")
+    out.push_u64(srv.stats.down_bytes)
+    out.push_str(",\"rules\":")
+    out.push_u64(srv.rules.rules.len())
+    out.push_str(",\"outbounds\":{")
+    let first = true
+    for k in srv.stats.by_out.keys_view() {
+        if !first { out.push_byte(',') }
+        json_escape(mut out, k)
+        out.push_byte(':')
+        out.push_u64(srv.stats.by_out.get_cloned(k) ?? 0)
+        first = false
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn configs_json(srv: Server) -> str {
+    let mixed_port: u16 = 0
+    for ib in srv.cfg.inbounds {
+        if ascii_lower(ib.kind.trim()) == "mixed" {
+            mixed_port = ib.port
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"mode\":")
+    json_escape(mut out, srv.pm.mode.name())
+    out.push_str(",\"log-level\":")
+    json_escape(mut out, srv.cfg.log_level)
+    out.push_str(",\"mixed-port\":")
+    out.push_u64(mixed_port.to_u64())
+    out.push_str(",\"allow-lan\":true,\"ipv6\":true}")
+    out.into_str_lossy()
+}
+
+priv fn push_outbound_json(mut out: std.bytes.Bytes, srv: Server, ob: Outbound) {
+    let alive = srv.pm.is_alive(ob.name)
+    let delay = srv.pm.delay_of(ob.name)
+    out.push_str("{\"name\":")
+    json_escape(mut out, ob.name)
+    out.push_str(",\"type\":")
+    json_escape(mut out, ob.kind.mihomo_type())
+    out.push_str(",\"alive\":")
+    out.push_str(if alive { "true" } else { "false" })
+    out.push_str(",\"history\":[")
+    if delay > 0 {
+        out.push_str("{\"delay\":")
+        out.push_u64(delay)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn push_group_json(mut out: std.bytes.Bytes, g: ProxyGroup) {
+    out.push_str("{\"name\":")
+    json_escape(mut out, g.name)
+    out.push_str(",\"type\":")
+    json_escape(mut out, g.kind.name())
+    out.push_str(",\"alive\":true,\"now\":")
+    json_escape(mut out, g.selected)
+    out.push_str(",\"all\":[")
+    let first = true
+    for m in g.proxies {
+        if !first { out.push_byte(',') }
+        json_escape(mut out, m)
+        first = false
+    }
+    out.push_str("],\"history\":[]}")
+}
+
+priv fn proxies_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"proxies\":{")
+    let first = true
+    for ob in srv.outbounds {
+        if !first { out.push_byte(',') }
+        json_escape(mut out, ob.name)
+        out.push_byte(':')
+        push_outbound_json(mut out, srv, ob)
+        first = false
+    }
+    for gname in srv.pm.group_order {
+        if srv.pm.groups.get_view(gname) is .Some(g) {
+            if !first { out.push_byte(',') }
+            json_escape(mut out, g.name)
+            out.push_byte(':')
+            push_group_json(mut out, g)
+            first = false
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn single_proxy_json(srv: Server, name: str) -> Option<str> {
+    if srv.pm.groups.get_view(name) is .Some(g) {
+        let out = std.bytes.Bytes.with_capacity(256)
+        push_group_json(mut out, g)
+        return .Some(out.into_str_lossy())
+    }
+    if find_outbound(srv.outbounds, name) is .Some(ob) {
+        let out = std.bytes.Bytes.with_capacity(256)
+        push_outbound_json(mut out, srv, ob)
+        return .Some(out.into_str_lossy())
+    }
+    .None
+}
+
+priv fn rules_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"rules\":[")
+    let first = true
+    for r in srv.rules.rules {
+        if !first { out.push_byte(',') }
+        out.push_str("{\"type\":")
+        json_escape(mut out, r.kind.name())
+        out.push_str(",\"payload\":")
+        json_escape(mut out, r.value)
+        out.push_str(",\"proxy\":")
+        json_escape(mut out, r.outbound)
+        out.push_byte('}')
+        first = false
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn connections_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"downloadTotal\":")
+    out.push_u64(srv.stats.down_bytes)
+    out.push_str(",\"uploadTotal\":")
+    out.push_u64(srv.stats.up_bytes)
+    out.push_str(",\"connections\":[")
+    let first = true
+    for k in srv.sessions.keys_view() {
+        if srv.sessions.get_view(k) is .Some(sess) {
+            if sess.in_kind is .Api { continue }
+            if !first { out.push_byte(',') }
+            out.push_str("{\"id\":\"")
+            out.push_u64(sess.id)
+            out.push_str("\",\"metadata\":{\"network\":\"tcp\",\"type\":")
+            json_escape(mut out, sess.in_kind.name())
+            out.push_str(",\"sourceIP\":")
+            let sip = if sess.src_ip is .Some(ip) { ip.text() } else { "" }
+            json_escape(mut out, sip)
+            out.push_str(",\"sourcePort\":\"")
+            out.push_u64(sess.src_port.to_u64())
+            out.push_str("\",\"host\":")
+            json_escape(mut out, sess.dest.host)
+            out.push_str(",\"destinationPort\":\"")
+            out.push_u64(sess.dest.port.to_u64())
+            out.push_str("\"},\"upload\":")
+            out.push_u64(sess.up_bytes)
+            out.push_str(",\"download\":")
+            out.push_u64(sess.down_bytes)
+            out.push_str(",\"start\":")
+            out.push_u64(sess.start_ms)
+            out.push_str(",\"chains\":[")
+            let cfirst = true
+            for c in sess.chain {
+                if !cfirst { out.push_byte(',') }
+                json_escape(mut out, c)
+                cfirst = false
+            }
+            out.push_str("],\"rule\":")
+            json_escape(mut out, sess.matched)
+            out.push_byte('}')
+            first = false
+        }
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn api_send_reply(mut s: Session, status: u16, reason: str, body: str) -> bool needs { std.sys.Net } {
+    http_reply(mut s, status, reason, body)
+}
+
+priv fn http_reply(mut s: Session, status: u16, reason: str, body: str) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n")
+    if status != 204 {
+        out.push_str("Content-Type: application/json\r\nContent-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if status != 204 {
+        out.push_str(body)
+    }
+    s.to_client.push_bytes(out.view_of())
+    s.phase = .ApiWrite
+    s.close_after_flush = true
+    if !flush_client(mut s) { return false }
+    s.to_client.len() > 0
+}
+
+priv fn parse_req_line(head_text: str) -> Option<(str, str, str)> {
+    let lines = head_text.lines()
+    if lines.len() == 0 { return .None }
+    let first = lines[0].trim()
+    let sp1 = try { first.find(" ")? } catch { std.NotFound { .. } => return .None }
+    let method = first[0..sp1].clone()
+    let rest = first[(sp1 + 1)..]
+    let sp2 = try { rest.find(" ")? } catch { std.NotFound { .. } => return .None }
+    let raw_path = rest[0..sp2]
+    let q = try { raw_path.find("?")? } catch { std.NotFound { .. } => raw_path.len() }
+    let query = if q + 1 < raw_path.len() { raw_path[(q + 1)..].clone() } else { "" }
+    .Some((method, raw_path[0..q].clone(), query))
+}
+
+priv fn query_param_u64(query: str, key: str, default_val: u64) -> u64 {
+    if query.len() == 0 { return default_val }
+    for pair in query.split("&") {
+        let eq = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        if eq < pair.len() && pair[0..eq] == key {
+            return std.num.parse_u64(pair[(eq + 1)..]) ?? default_val
+        }
+    }
+    default_val
+}
+
+priv fn query_param_str(query: str, key: str) -> Option<str> {
+    if query.len() == 0 { return .None }
+    for pair in query.split("&") {
+        let eq = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        if eq < pair.len() && pair[0..eq] == key {
+            return .Some(url_decode(pair[(eq + 1)..]))
+        }
+    }
+    .None
+}
+
+priv fn group_list_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"proxies\":[")
+    let first = true
+    for gname in srv.pm.group_order {
+        if srv.pm.groups.get_view(gname) is .Some(g) {
+            if !first { out.push_byte(',') }
+            push_group_json(mut out, g)
+            first = false
+        }
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn providers_rules_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"providers\":{")
+    let first = true
+    for name in srv.rules.providers.keys_view() {
+        if srv.rules.providers.get_view(name) is .Some(p) {
+            if !first { out.push_byte(',') }
+            json_escape(mut out, name)
+            out.push_str(":{\"name\":")
+            json_escape(mut out, name)
+            out.push_str(",\"type\":\"Rule\",\"vehicleType\":\"File\",\"behavior\":")
+            json_escape(mut out, p.behavior)
+            let count = if p.behavior == "domain" {
+                p.domains.len()
+            } else if p.behavior == "ipcidr" {
+                p.ip_set.v4.len() + p.ip_set.v6.len()
+            } else {
+                p.rules.len()
+            }
+            out.push_str(",\"ruleCount\":")
+            out.push_u64(count)
+            out.push_byte('}')
+            first = false
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn traffic_json(up: u64, down: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"up\":")
+    out.push_u64(up)
+    out.push_str(",\"down\":")
+    out.push_u64(down)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn memory_json(srv: Server) -> str {
+    // Estimate active buffer & session footprint
+    let est = srv.sessions.len() * (srv.buffer / 2) + srv.rules.rules.len() * 128 + srv.dns.cache.len() * 256
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{\"inuse\":")
+    out.push_u64(est)
+    out.push_str(",\"oslimit\":0}")
+    out.into_str_lossy()
+}
+
+priv fn upgrade_ws(mut s: Session, client_key: str, kind: WsStreamKind, initial_json: str, up: u64, down: u64, now: u64) -> bool needs { std.sys.Net } {
+    s.inbuf.clear()
+    s.to_client.push_bytes(ws_handshake_response(client_key))
+    ws_encode_text(initial_json, mut s.to_client)
+    s.phase = .ApiWs
+    s.ws_kind = kind
+    s.ws_last_push_ms = now
+    s.ws_prev_up = up
+    s.ws_prev_down = down
+    s.last_ms = now
+    flush_client(mut s)
+}
+
+/// Push periodic JSON frames to all connected WebSocket API clients (1 Hz).
+pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now = now_ms()
+    let ids: Vec<u64> = []
+    for k in srv.sessions.keys_view() {
+        if srv.sessions.get_view(k) is .Some(s) {
+            if s.phase is .ApiWs && now >= s.ws_last_push_ms && now - s.ws_last_push_ms >= 1000 {
+                ids.push(k)
+            }
+        }
+    }
+    for id in ids {
+        let held = srv.sessions.remove(id)
+        let .Some(sess) = held else { continue }
+        let s = sess
+        let payload = match s.ws_kind {
+            .Traffic => {
+                let up_d = if srv.stats.up_bytes >= s.ws_prev_up { srv.stats.up_bytes - s.ws_prev_up } else { 0 }
+                let down_d = if srv.stats.down_bytes >= s.ws_prev_down { srv.stats.down_bytes - s.ws_prev_down } else { 0 }
+                s.ws_prev_up = srv.stats.up_bytes
+                s.ws_prev_down = srv.stats.down_bytes
+                traffic_json(up_d, down_d)
+            },
+            .Connections => connections_json(srv),
+            .Memory => memory_json(srv),
+            .None => "",
+        }
+        if payload.len() == 0 {
+            srv.sessions.insert(id, s)
+            continue
+        }
+        if s.to_client.len() > srv.buffer {
+            close_fds(mut poll, s)
+            if srv.stats.active > 0 { srv.stats.active -= 1 }
+            continue
+        }
+        ws_encode_text(payload, mut s.to_client)
+        s.ws_last_push_ms = now
+        s.last_ms = now
+        if flush_client(mut s) {
+            sync_interest(mut poll, mut s, srv.buffer)
+            srv.sessions.insert(id, s)
+        } else {
+            close_fds(mut poll, s)
+            if srv.stats.active > 0 { srv.stats.active -= 1 }
+        }
+    }
+}
+
+priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let new_cfg = try { load_config(path)? } catch {
+        ConfigError { msg } => return .Err(msg),
+        std.sys.IoError { path: err_path, kind } => return .Err("cannot read $err_path ($kind)"),
+        std.Malformed { at } => return .Err("malformed config at $at"),
+    }
+    let tables = try { load_external_tables(new_cfg)? } catch {
+        ConfigError { msg } => return .Err(msg),
+        std.sys.IoError { path: err_path, kind } => return .Err("external table $err_path ($kind)"),
+        std.Malformed { at } => return .Err("bad CIDR at $at"),
+    }
+    let geo = tables.0
+    let providers = tables.1
+    let new_rules = try { build_rules_with_providers(new_cfg.rules, move geo, move providers, "direct")? } catch {
+        ConfigError { msg } => return .Err(msg),
+    }
+    let new_outs = build_outbounds(new_cfg.outbounds)
+    let new_pm = try { build_proxy_manager(new_cfg.proxy_groups, new_outs, new_cfg.mode)? } catch {
+        ConfigError { msg } => return .Err(msg),
+    }
+    // Preserve previous manual selector choices if the member still exists
+    for gname in srv.pm.group_order {
+        if srv.pm.groups.get_view(gname) is .Some(old_g) {
+            if old_g.kind is .Select {
+                let _ = new_pm.select_proxy(gname, old_g.selected)
+            }
+        }
+    }
+    // Rebuild Fake-IP pool & DNS hosts/rules while keeping bound sockets untouched
+    let new_fake_ip = try { FakeIpPool.build(new_cfg.dns.fake_ip, new_cfg.dns.fake_ip_range, new_cfg.dns.fake_ip_filter)? } catch {
+        ConfigError { msg } => return .Err(msg),
+    }
+    let new_splits: Vec<DnsSplit> = []
+    for r in new_cfg.dns.rules {
+        if parse_hostport(r.server) is .Some(addr) {
+            let k = ascii_lower(r.kind.trim().replace("-", "_"))
+            let rk = if k == "domain" { RuleKind.Domain } else if k == "domain_keyword" { RuleKind.DomainKeyword } else if k == "domain_wildcard" { RuleKind.DomainWildcard } else { RuleKind.DomainSuffix }
+            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: addr })
+        }
+    }
+    let new_hosts: Map<str, str> = Map.new()
+    for hk in new_cfg.dns.hosts.keys_view() {
+        if new_cfg.dns.hosts.get_view(hk) is .Some(hv) {
+            new_hosts.insert(ascii_lower(hk.trim()), hv.trim().clone())
+        }
+    }
+    let new_servers: Vec<std.sys.SocketAddr> = []
+    for s in new_cfg.dns.servers {
+        if parse_hostport(s) is .Some(addr) {
+            new_servers.push(addr)
+        }
+    }
+    srv.dns.fake_ip = new_fake_ip
+    srv.dns.splits = new_splits
+    srv.dns.hosts = new_hosts
+    srv.dns.servers = new_servers
+    srv.dns.cache_enabled = new_cfg.dns.cache
+    srv.dns.timeout_ms = new_cfg.timeouts.dns_ms
+    srv.dns.flush_cache()
+    srv.resolve_cache.clear()
+    srv.rules = new_rules
+    srv.outbounds = new_outs
+    srv.pm = new_pm
+    srv.probes.interval_ms = new_cfg.timeouts.probe_interval_ms
+    srv.cfg = new_cfg
+    srv.config_path = path.clone()
+    .Ok(())
+}
+
+pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+    let raw = s.inbuf.view_of()
+    let .Some(end) = header_end(raw) else { return false }
+    let head_bytes = raw[0..end]
+    let body_text = if raw.len() > end { bytes_text(raw[end..]).trim() } else { "" }
+    let head_text = bytes_text(head_bytes)
+    let .Some(req) = parse_req_line(head_text) else {
+        return http_reply(mut s, 400, "Bad Request", "{\"message\":\"bad request\"}")
+    }
+    let method = req.0
+    let path = req.1
+    let query = req.2
+
+    if method == "OPTIONS" {
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if srv.cfg.api_secret.len() > 0 {
+        let ok = if bearer_token(head_bytes) is .Some(tok) {
+            tok == srv.cfg.api_secret
+        } else if query_param_str(query, "token") is .Some(tok) {
+            tok == srv.cfg.api_secret
+        } else {
+            false
+        }
+        if !ok {
+            return http_reply(mut s, 401, "Unauthorized", "{\"message\":\"Unauthorized\"}")
+        }
+    }
+
+    if method == "GET" && path == "/health" {
+        return http_reply(mut s, 200, "OK", "{\"status\":\"ok\"}")
+    }
+    if method == "GET" && path == "/stats" {
+        return http_reply(mut s, 200, "OK", stats_json(srv))
+    }
+    if method == "GET" && path == "/version" {
+        return http_reply(mut s, 200, "OK", "{\"version\":\"0.3.0\",\"meta\":true,\"engine\":\"vein\"}")
+    }
+    if method == "GET" && path == "/traffic" {
+        if ws_request_key(head_bytes) is .Some(ws_key) {
+            return upgrade_ws(mut s, ws_key, .Traffic, traffic_json(0, 0), srv.stats.up_bytes, srv.stats.down_bytes, now_ms())
+        }
+        return http_reply(mut s, 200, "OK", traffic_json(srv.stats.up_bytes, srv.stats.down_bytes))
+    }
+    if method == "GET" && path == "/memory" {
+        let body = memory_json(srv)
+        if ws_request_key(head_bytes) is .Some(ws_key) {
+            return upgrade_ws(mut s, ws_key, .Memory, body, 0, 0, now_ms())
+        }
+        return http_reply(mut s, 200, "OK", body)
+    }
+    if method == "GET" && path == "/group" {
+        return http_reply(mut s, 200, "OK", group_list_json(srv))
+    }
+    if method == "GET" && path == "/providers/rules" {
+        return http_reply(mut s, 200, "OK", providers_rules_json(srv))
+    }
+    if method == "GET" && path == "/configs" {
+        return http_reply(mut s, 200, "OK", configs_json(srv))
+    }
+    if method == "PUT" && path == "/configs" {
+        let target = if body_text.len() > 0 {
+            let req = try { std.json.decode<ConfigReloadReq>(body_text)? } catch { std.json.Bad { .. } => {
+                return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid JSON\"}")
+            } }
+            if req.path.trim().len() > 0 { req.path.trim().clone() } else { srv.config_path.clone() }
+        } else {
+            srv.config_path.clone()
+        }
+        if target.len() == 0 {
+            return http_reply(mut s, 400, "Bad Request", "{\"message\":\"no config path configured\"}")
+        }
+        match reload_config(mut srv, target) {
+            .Ok(()) => return http_reply(mut s, 204, "No Content", ""),
+            .Err(msg) => {
+                let err_out = std.bytes.Bytes.with_capacity(msg.len() + 20)
+                err_out.push_str("{\"message\":")
+                json_escape(mut err_out, msg)
+                err_out.push_byte('}')
+                return http_reply(mut s, 400, "Bad Request", err_out.into_str_lossy())
+            },
+        }
+    }
+    if method == "PATCH" && path == "/configs" {
+        let patch = try { std.json.decode<ConfigPatchReq>(body_text)? } catch { std.json.Bad { .. } => {
+            return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid JSON\"}")
+        } }
+        if patch.mode.len() > 0 {
+            let .Some(m) = parse_mode(patch.mode) else {
+                return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid mode\"}")
+            }
+            srv.pm.mode = m
+            srv.cfg.mode = m.name()
+        }
+        if patch.log_level.len() > 0 {
+            srv.cfg.log_level = patch.log_level.clone()
+        }
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if method == "GET" && path == "/proxies" {
+        return http_reply(mut s, 200, "OK", proxies_json(srv))
+    }
+    if path.starts_with("/proxies/") {
+        let rest = path[9..]
+        if method == "GET" && rest.ends_with("/delay") {
+            let name = url_decode(rest[0..(rest.len() - 6)])
+            let timeout = query_param_u64(query, "timeout", 5000)
+            let target_ob: Option<Outbound> = if srv.pm.groups.contains(name) {
+                let resolved = srv.pm.resolve(name, "delay.test", srv.outbounds)
+                .Some(resolved.0)
+            } else {
+                find_outbound(srv.outbounds, name)
+            }
+            let .Some(ob) = target_ob else {
+                return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy not found\"}")
+            }
+            if ob.kind is .Direct {
+                srv.pm.record_success(ob.name, 1, now_ms())
+                return http_reply(mut s, 200, "OK", "{\"delay\":1}")
+            }
+            if ob.kind is .Reject {
+                return http_reply(mut s, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
+            }
+            let in_flight = start_probe(mut srv, mut poll, ob, timeout, s.id)
+            if in_flight {
+                s.phase = .ApiWait
+                return true
+            }
+            // Completed synchronously (e.g. instant connect or immediate error)
+            let d = srv.pm.delay_of(ob.name)
+            if srv.pm.is_alive(ob.name) && d > 0 {
+                return http_reply(mut s, 200, "OK", "{\"delay\":$d}")
+            }
+            return http_reply(mut s, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
+        }
+        let name = url_decode(rest)
+        if method == "GET" {
+            if single_proxy_json(srv, name) is .Some(body) {
+                return http_reply(mut s, 200, "OK", body)
+            }
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy not found\"}")
+        }
+        if method == "PUT" {
+            let req_body = try { std.json.decode<ProxySelectReq>(body_text)? } catch { std.json.Bad { .. } => {
+                return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid JSON\"}")
+            } }
+            if !srv.pm.groups.contains(name) {
+                return http_reply(mut s, 404, "Not Found", "{\"message\":\"group not found\"}")
+            }
+            if srv.pm.select_proxy(name, req_body.name) {
+                return http_reply(mut s, 204, "No Content", "")
+            }
+            return http_reply(mut s, 400, "Bad Request", "{\"message\":\"proxy not in group\"}")
+        }
+    }
+    if method == "GET" && path == "/rules" {
+        return http_reply(mut s, 200, "OK", rules_json(srv))
+    }
+    if method == "GET" && path == "/connections" {
+        let body = connections_json(srv)
+        if ws_request_key(head_bytes) is .Some(ws_key) {
+            return upgrade_ws(mut s, ws_key, .Connections, body, 0, 0, now_ms())
+        }
+        return http_reply(mut s, 200, "OK", body)
+    }
+    if method == "DELETE" && path == "/connections" {
+        let ids: Vec<u64> = []
+        for k in srv.sessions.keys_view() {
+            if srv.sessions.get_view(k) is .Some(sess) {
+                if !(sess.in_kind is .Api) { ids.push(k) }
+            }
+        }
+        for id in ids {
+            close_session(mut srv, mut poll, id)
+        }
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if method == "DELETE" && path.starts_with("/connections/") {
+        let id_str = path[13..]
+        let id = std.num.parse_u64(id_str) ?? 0
+        if id > 0 {
+            close_session(mut srv, mut poll, id)
+        }
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if (method == "POST" || method == "DELETE") && path == "/cache/dns/flush" {
+        srv.dns.flush_cache()
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    http_reply(mut s, 404, "Not Found", "{\"message\":\"not found\"}")
+}
+
+test "url_decode handles percent-encoding" {
+    assert url_decode("My%20Proxy%2F1") == "My Proxy/1"
+    assert url_decode("plain") == "plain"
+}

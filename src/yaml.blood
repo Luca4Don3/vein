@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+priv fn strip_yaml_comment(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if c == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if c == '#' && !in_sq && !in_dq {
+            if i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t' {
+                return line[0..i].clone()
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn count_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+priv fn unquote_yaml(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 {
+        let a = s.byte(0)
+        let b = s.byte(s.len() - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return s[1..(s.len() - 1)].clone()
+        }
+    }
+    s
+}
+
+/// Split a YAML `key: value` line outside quotes.
+priv fn split_kv(text: str) -> Option<(str, str)> {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if c == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if c == ':' && !in_sq && !in_dq {
+            if i + 1 == text.len() || text.byte(i + 1) == ' ' || text.byte(i + 1) == '\t' {
+                let k = unquote_yaml(text[0..i])
+                let v = if i + 1 < text.len() { text[(i + 1)..].trim() } else { "" }
+                return .Some((k, v))
+            }
+        }
+    }
+    .None
+}
+
+/// Split comma-separated items inside `[...]` or `{...}`, respecting nested brackets and quotes.
+priv fn split_flow_items(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    for i in 0..inner.len() {
+        let c = inner.byte(i)
+        if c == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if c == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if c == '[' || c == '{' {
+                depth += 1
+            } else if (c == ']' || c == '}') && depth > 0 {
+                depth -= 1
+            } else if c == ',' && depth == 0 {
+                let item = inner[start..i].trim()
+                if item.len() > 0 { out.push(item) }
+                start = i + 1
+            }
+        }
+    }
+    if start < inner.len() {
+        let tail = inner[start..].trim()
+        if tail.len() > 0 { out.push(tail) }
+    }
+    out
+}
+
+priv fn parse_flow_list(text: str) -> Vec<str> {
+    let s = text.trim()
+    let out: Vec<str> = []
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' {
+        return out
+    }
+    let items = split_flow_items(s[1..(s.len() - 1)])
+    for item in items {
+        let v = unquote_yaml(item)
+        if v.len() > 0 { out.push(v) }
+    }
+    out
+}
+
+priv fn parse_flow_map(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let s = text.trim()
+    if s.len() < 2 || s.byte(0) != '{' || s.byte(s.len() - 1) != '}' {
+        return out
+    }
+    let items = split_flow_items(s[1..(s.len() - 1)])
+    for item in items {
+        if split_kv(item) is .Some(kv) {
+            out.insert(ascii_lower(kv.0), kv.1.clone())
+        }
+    }
+    out
+}
+
+priv fn normalize_dns_server(raw: str) -> str {
+    let s = unquote_yaml(raw)
+    if s.contains("://") {
+        // Strip udp:// prefix if present; skip unsupported doh/dot schemes gracefully
+        if starts_with_ignore_ascii(s, "udp://") {
+            s = s[6..].clone()
+        } else {
+            return ""
+        }
+    }
+    if parse_hostport(s) is .Some(addr) {
+        if addr.port() == 0 {
+            match addr.ip() {
+                .V4(v4) => "${v4.text()}:53",
+                .V6(v6) => "[${v6.text()}]:53",
+            }
+        } else {
+            s
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn normalize_outbound_ref(raw: str) -> str {
+    let s = unquote_yaml(raw)
+    let low = ascii_lower(s)
+    if low == "direct" {
+        "direct"
+    } else if low == "reject" {
+        "reject"
+    } else {
+        s
+    }
+}
+
+priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
+    let kind_raw = unquote_yaml(m.get_cloned("type") ?? m.get_cloned("kind") ?? "direct")
+    let port_u64 = std.num.parse_u64(unquote_yaml(m.get_cloned("port") ?? "0")) ?? 0
+    OutboundCfg {
+        name: unquote_yaml(m.get_cloned("name") ?? ""),
+        kind: kind_raw,
+        server: unquote_yaml(m.get_cloned("server") ?? ""),
+        port: if port_u64 <= 65535 { port_u64.to_u16() } else { 0 },
+        username: unquote_yaml(m.get_cloned("username") ?? ""),
+        pass: unquote_yaml(m.get_cloned("password") ?? m.get_cloned("pass") ?? ""),
+        cipher: unquote_yaml(m.get_cloned("cipher") ?? ""),
+        uuid: unquote_yaml(m.get_cloned("uuid") ?? ""),
+    }
+}
+
+priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>) -> ProxyGroupCfg {
+    let members: Vec<str> = []
+    if list_proxies.len() > 0 {
+        for p in list_proxies { members.push(normalize_outbound_ref(p)) }
+    } else if m.get_cloned("proxies") is .Some(raw_list) {
+        for p in parse_flow_list(raw_list) { members.push(normalize_outbound_ref(p)) }
+    }
+    let tol = std.num.parse_u64(unquote_yaml(m.get_cloned("tolerance") ?? m.get_cloned("tolerance_ms") ?? "150")) ?? 150
+    ProxyGroupCfg {
+        name: unquote_yaml(m.get_cloned("name") ?? ""),
+        kind: unquote_yaml(m.get_cloned("type") ?? m.get_cloned("kind") ?? "select"),
+        proxies: members,
+        strategy: unquote_yaml(m.get_cloned("strategy") ?? "round-robin"),
+        tolerance_ms: tol,
+    }
+}
+
+priv fn rule_from_csv(raw: str) -> Option<RuleSource> {
+    let s = unquote_yaml(raw)
+    let parts = s.split(",")
+    if parts.len() < 2 {
+        return .None
+    }
+    let kind = ascii_lower(parts[0].trim())
+    if kind == "match" {
+        return .Some(RuleSource {
+            kind: "match",
+            value: "",
+            outbound: normalize_outbound_ref(parts[1]),
+            no_resolve: false,
+        })
+    }
+    if parts.len() < 3 {
+        return .None
+    }
+    let no_res = parts.len() >= 4 && ascii_lower(parts[3].trim()) == "no-resolve"
+    .Some(RuleSource {
+        kind: parts[0].trim(),
+        value: parts[1].trim(),
+        outbound: normalize_outbound_ref(parts[2]),
+        no_resolve: no_res,
+    })
+}
+
+/// Parse a Mihomo / Clash-compatible YAML configuration file into Vein's `Config`.
+pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
+    let cfg = Config {}
+    let bind_addr = "127.0.0.1"
+    let allow_lan = false
+    let mixed_port: u16 = 0
+    let http_port: u16 = 0
+    let socks_port: u16 = 0
+    let redir_port: u16 = 0
+    let tproxy_port: u16 = 0
+    let dns_enable = false
+    let dns_listen_raw = ""
+
+    let section = ""
+    let sub_section = ""
+    let cur_item: Map<str, str> = Map.new()
+    let cur_item_proxies: Vec<str> = []
+    let cur_item_active = false
+    let cur_prov_name = ""
+
+    let lines = text.lines()
+    for raw_line in lines {
+        let clean = strip_yaml_comment(raw_line)
+        let trimmed = clean.trim()
+        if trimmed.len() == 0 { continue }
+        let indent = count_indent(clean)
+
+        // Top-level key (indent == 0)
+        if indent == 0 {
+            if cur_item_active {
+                if section == "proxies" {
+                    cfg.outbounds.push(proxy_from_map(cur_item))
+                } else if section == "proxy-groups" {
+                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+                }
+                cur_item = Map.new()
+                cur_item_proxies = []
+                cur_item_active = false
+            }
+            sub_section = ""
+            cur_prov_name = ""
+            let .Some(kv) = split_kv(trimmed) else { continue }
+            let key = ascii_lower(kv.0)
+            let val = kv.1
+            if key == "mode" {
+                cfg.mode = ascii_lower(unquote_yaml(val))
+                section = ""
+            } else if key == "log-level" || key == "log_level" {
+                cfg.log_level = ascii_lower(unquote_yaml(val))
+                section = ""
+            } else if key == "allow-lan" {
+                allow_lan = ascii_lower(unquote_yaml(val)) == "true"
+                section = ""
+            } else if key == "bind-address" {
+                let b = unquote_yaml(val)
+                bind_addr = if b == "*" { "0.0.0.0" } else { b }
+                section = ""
+            } else if key == "mixed-port" {
+                mixed_port = parse_port(unquote_yaml(val)) ?? 0
+                section = ""
+            } else if key == "port" {
+                http_port = parse_port(unquote_yaml(val)) ?? 0
+                section = ""
+            } else if key == "socks-port" {
+                socks_port = parse_port(unquote_yaml(val)) ?? 0
+                section = ""
+            } else if key == "redir-port" {
+                redir_port = parse_port(unquote_yaml(val)) ?? 0
+                section = ""
+            } else if key == "tproxy-port" {
+                tproxy_port = parse_port(unquote_yaml(val)) ?? 0
+                section = ""
+            } else if key == "external-controller" || key == "api" {
+                cfg.api = unquote_yaml(val)
+                section = ""
+            } else if key == "secret" || key == "api_secret" {
+                cfg.api_secret = unquote_yaml(val)
+                section = ""
+            } else if key == "proxies" || key == "proxy-groups" || key == "rules" || key == "rule-providers" || key == "geoip" || key == "hosts" || key == "dns" {
+                section = key
+            } else {
+                section = ""
+            }
+            continue
+        }
+
+        // Indented content inside a top-level section
+        if section == "proxies" {
+            if trimmed.starts_with("- ") {
+                if cur_item_active {
+                    cfg.outbounds.push(proxy_from_map(cur_item))
+                    cur_item = Map.new()
+                    cur_item_active = false
+                }
+                let rest = trimmed[2..].trim()
+                if rest.starts_with("{") {
+                    cfg.outbounds.push(proxy_from_map(parse_flow_map(rest)))
+                } else {
+                    cur_item_active = true
+                    if split_kv(rest) is .Some(kv) {
+                        cur_item.insert(ascii_lower(kv.0), kv.1.clone())
+                    }
+                }
+            } else if cur_item_active {
+                if split_kv(trimmed) is .Some(kv) {
+                    cur_item.insert(ascii_lower(kv.0), kv.1.clone())
+                }
+            }
+        } else if section == "proxy-groups" {
+            if trimmed.starts_with("- ") && indent <= 2 {
+                if cur_item_active {
+                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+                    cur_item = Map.new()
+                    cur_item_proxies = []
+                    cur_item_active = false
+                }
+                sub_section = ""
+                let rest = trimmed[2..].trim()
+                if rest.starts_with("{") {
+                    cfg.proxy_groups.push(group_from_map(parse_flow_map(rest), []))
+                } else {
+                    cur_item_active = true
+                    if split_kv(rest) is .Some(kv) {
+                        cur_item.insert(ascii_lower(kv.0), kv.1.clone())
+                    }
+                }
+            } else if cur_item_active {
+                if trimmed.starts_with("- ") && sub_section == "proxies" {
+                    cur_item_proxies.push(unquote_yaml(trimmed[2..]))
+                } else if split_kv(trimmed) is .Some(kv) {
+                    let k = ascii_lower(kv.0)
+                    if k == "proxies" && kv.1.len() == 0 {
+                        sub_section = "proxies"
+                    } else {
+                        sub_section = ""
+                        cur_item.insert(k, kv.1.clone())
+                    }
+                }
+            }
+        } else if section == "rules" {
+            if trimmed.starts_with("- ") {
+                if rule_from_csv(trimmed[2..]) is .Some(r) {
+                    cfg.rules.push(r)
+                }
+            }
+        } else if section == "rule-providers" {
+            if indent <= 2 {
+                if split_kv(trimmed) is .Some(kv) {
+                    cur_prov_name = kv.0.clone()
+                    if kv.1.starts_with("{") {
+                        let m = parse_flow_map(kv.1)
+                        cfg.rule_providers.insert(cur_prov_name.clone(), RuleProviderCfg {
+                            behavior: unquote_yaml(m.get_cloned("behavior") ?? "classical"),
+                            path: unquote_yaml(m.get_cloned("path") ?? ""),
+                        })
+                        cur_prov_name = ""
+                    } else {
+                        cfg.rule_providers.insert(cur_prov_name.clone(), RuleProviderCfg {})
+                    }
+                }
+            } else if cur_prov_name.len() > 0 {
+                if split_kv(trimmed) is .Some(kv) {
+                    let k = ascii_lower(kv.0)
+                    let held = cfg.rule_providers.remove(cur_prov_name) ?? RuleProviderCfg {}
+                    if k == "behavior" { held.behavior = unquote_yaml(kv.1) }
+                    if k == "path" { held.path = unquote_yaml(kv.1) }
+                    cfg.rule_providers.insert(cur_prov_name.clone(), held)
+                }
+            }
+        } else if section == "geoip" {
+            if split_kv(trimmed) is .Some(kv) {
+                cfg.geoip.insert(ascii_lower(kv.0), unquote_yaml(kv.1))
+            }
+        } else if section == "hosts" {
+            if split_kv(trimmed) is .Some(kv) {
+                cfg.dns.hosts.insert(ascii_lower(kv.0), unquote_yaml(kv.1))
+            }
+        } else if section == "dns" {
+            if indent <= 2 {
+                sub_section = ""
+                if split_kv(trimmed) is .Some(kv) {
+                    let k = ascii_lower(kv.0)
+                    let v = unquote_yaml(kv.1)
+                    if k == "enable" {
+                        dns_enable = ascii_lower(v) == "true"
+                    } else if k == "listen" {
+                        dns_listen_raw = v
+                    } else if k == "enhanced-mode" {
+                        cfg.dns.fake_ip = ascii_lower(v) == "fake-ip"
+                    } else if k == "fake-ip-range" {
+                        cfg.dns.fake_ip_range = v
+                    } else if k == "cache" {
+                        cfg.dns.cache = ascii_lower(v) != "false"
+                    } else if k == "nameserver" || k == "default-nameserver" {
+                        if kv.1.starts_with("[") {
+                            for s in parse_flow_list(kv.1) {
+                                let ns = normalize_dns_server(s)
+                                if ns.len() > 0 { cfg.dns.servers.push(ns) }
+                            }
+                        } else {
+                            sub_section = "nameserver"
+                        }
+                    } else if k == "fake-ip-filter" {
+                        if kv.1.starts_with("[") {
+                            for f in parse_flow_list(kv.1) { cfg.dns.fake_ip_filter.push(f.clone()) }
+                        } else {
+                            sub_section = "fake-ip-filter"
+                        }
+                    } else if k == "nameserver-policy" {
+                        sub_section = "nameserver-policy"
+                    } else if k == "hosts" {
+                        sub_section = "hosts"
+                    }
+                }
+            } else if sub_section == "nameserver" && trimmed.starts_with("- ") {
+                let ns = normalize_dns_server(trimmed[2..])
+                if ns.len() > 0 { cfg.dns.servers.push(ns) }
+            } else if sub_section == "fake-ip-filter" && trimmed.starts_with("- ") {
+                cfg.dns.fake_ip_filter.push(unquote_yaml(trimmed[2..]))
+            } else if sub_section == "nameserver-policy" {
+                if split_kv(trimmed) is .Some(kv) {
+                    let ns = normalize_dns_server(kv.1)
+                    if ns.len() > 0 {
+                        let pat = ascii_lower(kv.0)
+                        let rkind = if pat.starts_with("+.") || pat.contains("*") || pat.contains("?") { "domain_wildcard" } else { "domain" }
+                        cfg.dns.rules.push(DnsRuleCfg { kind: rkind, value: pat, server: ns })
+                    }
+                }
+            } else if sub_section == "hosts" {
+                if split_kv(trimmed) is .Some(kv) {
+                    cfg.dns.hosts.insert(ascii_lower(kv.0), unquote_yaml(kv.1))
+                }
+            }
+        }
+    }
+
+    // Flush trailing proxy or group
+    if cur_item_active {
+        if section == "proxies" {
+            cfg.outbounds.push(proxy_from_map(cur_item))
+        } else if section == "proxy-groups" {
+            cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+        }
+    }
+
+    let listen_ip = if allow_lan && bind_addr == "127.0.0.1" { "0.0.0.0" } else { bind_addr }
+    if mixed_port > 0 {
+        cfg.inbounds.push(InboundCfg { name: "mixed", kind: "mixed", listen: listen_ip.clone(), port: mixed_port })
+    }
+    if http_port > 0 {
+        cfg.inbounds.push(InboundCfg { name: "http", kind: "http", listen: listen_ip.clone(), port: http_port })
+    }
+    if socks_port > 0 {
+        cfg.inbounds.push(InboundCfg { name: "socks5", kind: "socks5", listen: listen_ip.clone(), port: socks_port })
+    }
+    if redir_port > 0 {
+        cfg.inbounds.push(InboundCfg { name: "redirect", kind: "redirect", listen: listen_ip.clone(), port: redir_port })
+    }
+    if tproxy_port > 0 {
+        cfg.inbounds.push(InboundCfg { name: "tproxy", kind: "tproxy", listen: listen_ip.clone(), port: tproxy_port })
+    }
+
+    if dns_enable && dns_listen_raw.len() > 0 {
+        let .Some(daddr) = parse_hostport(dns_listen_raw) else { fail ConfigError { msg: "bad dns.listen: $dns_listen_raw" } }
+        cfg.dns.listen = daddr.ip().text()
+        cfg.dns.port = daddr.port()
+    }
+
+    cfg
+}
+
+test "parse Mihomo YAML config" {
+    let yaml = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+secret: my-secret
+
+dns:
+  enable: true
+  listen: 127.0.0.1:5354
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "+.local"
+  nameserver:
+    - 223.5.5.5
+    - 1.1.1.1:53
+
+hosts:
+  router.lan: 192.168.1.1
+
+proxies:
+  - { name: "ss-hk", type: ss, server: 10.0.0.2, port: 8388, cipher: aes-256-gcm, password: "pw" }
+  - name: socks-jp
+    type: socks5
+    server: 10.0.0.3
+    port: 1080
+
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies:
+      - ss-hk
+      - socks-jp
+  - { name: Proxy, type: select, proxies: [Auto, DIRECT] }
+
+rules:
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - MATCH,Proxy
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    validate(cfg)?
+    assert cfg.mode == "rule"
+    assert cfg.api == "127.0.0.1:9090"
+    assert cfg.api_secret == "my-secret"
+    assert cfg.inbounds.len() == 1 && cfg.inbounds[0].port == 7890
+    assert cfg.outbounds.len() == 2 && cfg.outbounds[0].cipher == "aes-256-gcm"
+    assert cfg.proxy_groups.len() == 2 && cfg.proxy_groups[1].proxies.len() == 2
+    assert cfg.rules.len() == 3 && cfg.rules[2].outbound == "Proxy"
+    assert cfg.dns.port == 5354 && cfg.dns.fake_ip == true
+    assert cfg.dns.servers.len() == 2 && cfg.dns.servers[0] == "223.5.5.5:53"
+}

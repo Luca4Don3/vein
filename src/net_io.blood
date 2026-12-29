@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-pub enum IoStep { Moved(u64), Blocked, Ended, Failed }
+@derive(Copy) pub enum IoStep { Moved(u64), Blocked, Ended, Failed }
 
 pub fn step_of(err: std.sys.IoError) -> IoStep {
     match err.kind {
@@ -88,6 +88,6 @@ pub fn unwatch(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
 
 pub fn shutdown_write_raw(fd: i32) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
-    let _ = try { std.sys.Net.shutdown_write(f)? } catch { std.sys.IoError { kind: _, path: _ } => () }
+    let _ok = try { std.sys.Net.shutdown_write(f)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
     let _ = std.os.into_raw(move f)
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-/// Read the original destination of a TPROXY-accepted socket.
-priv fn getsockname_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
+/// Read the local bound address of a socket (TPROXY original dst or ephemeral UDP bind).
+pub fn getsockname_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
     let sa = std.os.SockAddrIn { len: 16, family: 2, port: 0, addr: 0, zero: [0u8; 120] }
     let len = std.os.SockLen { len: 128 }
     let ok = try { std.os.Libc.getsockname(fd, mut sa, mut len)?; true } catch { std.os.Errno { code: _ } => false }

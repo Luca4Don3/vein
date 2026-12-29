@@ -115,8 +115,29 @@ pub fn build_a(query: [u8], ip: std.sys.Ipv4Addr, ttl: u32) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Build an AAAA response pointing at `ip`.
+pub fn build_aaaa(query: [u8], ip: std.sys.Ipv6Addr, ttl: u32) -> Vec<u8> {
+    let .Some(q) = parse_query(query) else { return [] }
+    let out = std.bytes.Bytes.with_capacity(q.question_end + 28)
+    out.push_u16_be(q.id)
+    out.push_u16_be(0x8180)
+    out.push_u16_be(1)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_bytes(query[12..q.question_end])
+    out.push_bytes([0xc0, 0x0c])
+    out.push_u16_be(28)
+    out.push_u16_be(1)
+    out.push_u32_be(ttl)
+    out.push_u16_be(16)
+    let oct = ip.octets()
+    out.push_bytes(oct)
+    out.into_vec()
+}
+
 /// Build a NXDOMAIN response that echoes the question.
-pub fn build_nxdomain(query: [u8]) -> Vec<u8> {
+priv fn build_nxdomain(query: [u8]) -> Vec<u8> {
     let .Some(q) = parse_query(query) else { return [] }
     let out = std.bytes.Bytes.with_capacity(q.question_end)
     out.push_u16_be(q.id)
@@ -138,7 +159,7 @@ pub fn set_id(mut buf: Vec<u8>, id: u16) {
 }
 
 /// Read the first A record address from a DNS response.
-pub fn first_a(buf: [u8]) -> Option<std.sys.Ipv4Addr> {
+priv fn first_a(buf: [u8]) -> Option<std.sys.Ipv4Addr> {
     if buf.len() < 12 {
         return .None
     }

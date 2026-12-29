@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Parse a canonical UUID string into its 16 raw big-endian bytes for VLESS v0.
+pub fn parse_vless_uuid(s: str) -> Option<[u8; 16]> {
+    let parsed: Option<std.Uuid> = try { .Some(std.Uuid.parse(s.trim())?) } catch { std.Malformed { .. } => .None }
+    let .Some(u) = parsed else { return .None }
+    let out = [0u8; 16]
+    for i in 0..8 {
+        out[i] = ((u.hi >> (56 - (i * 8))) & 255).to_u8()
+        out[i + 8] = ((u.lo >> (56 - (i * 8))) & 255).to_u8()
+    }
+    .Some(out)
+}
+
+/// Encode a VLESS v0 TCP request header followed by `initial_payload`.
+/// Wire format: `[ver=0][uuid:16][addons_len=0][cmd=1][port_be:2][atyp][addr][payload]`.
+/// Note: VLESS address types are 1 = IPv4, 2 = Domain, 3 = IPv6 (different from SOCKS5/SS!).
+pub fn vless_encode_request(uuid: [u8; 16], host: str, port: u16, initial_payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.push_byte(0u8)
+    out.push_bytes(uuid)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u16_be(port)
+    if parse_ip(host) is .Some(ip) {
+        match ip {
+            .V4(v4) => {
+                out.push_byte(1u8)
+                out.push_bytes(v4.octets())
+            },
+            .V6(v6) => {
+                out.push_byte(3u8)
+                out.push_bytes(v6.octets())
+            },
+        }
+    } else {
+        if host.len() == 0 || host.len() > 255 {
+            return false
+        }
+        out.push_byte(2u8)
+        out.push_byte(host.len().to_u8())
+        out.push_str(host)
+    }
+    if initial_payload.len() > 0 {
+        out.push_bytes(initial_payload)
+    }
+    true
+}
+
+/// Per-session VLESS v0 response header stripper.
+/// Consumes `[ver=0][addons_len:1][addons:addons_len]` once, then passes bytes straight through.
+pub struct VlessRx {
+    pub head_done: bool
+    pub buf: std.bytes.Bytes
+}
+
+pub fn VlessRx.new() -> VlessRx {
+    VlessRx { head_done: false, buf: std.bytes.Bytes.new() }
+}
+
+pub fn VlessRx.feed(mut rx: VlessRx, data: [u8], mut out: std.bytes.Bytes) -> bool {
+    if rx.head_done {
+        if data.len() > 0 {
+            out.push_bytes(data)
+        }
+        return true
+    }
+    if data.len() > 0 {
+        rx.buf.push_bytes(data)
+    }
+    if rx.buf.len() < 2 {
+        return true
+    }
+    if rx.buf.byte(0) != 0u8 {
+        return false
+    }
+    let addons_len = rx.buf.byte(1).to_u64()
+    let need = 2 + addons_len
+    if rx.buf.len() < need {
+        return true
+    }
+    if rx.buf.len() > need {
+        out.push_bytes(rx.buf.view_of()[need..])
+    }
+    rx.buf = std.bytes.Bytes.new()
+    rx.head_done = true
+    true
+}
+
+test "vless uuid parsing" {
+    let .Some(bytes) = parse_vless_uuid("550e8400-e29b-41d4-a716-446655440000") else { assert false; return }
+    assert bytes[0] == 0x55 && bytes[1] == 0x0e && bytes[2] == 0x84 && bytes[3] == 0x00
+    assert bytes[14] == 0x00 && bytes[15] == 0x00
+    assert parse_vless_uuid("not-a-uuid") is .None
+    assert parse_vless_uuid("") is .None
+}
+
+test "vless v0 request encoding for ipv4, ipv6 and domain" {
+    let .Some(uuid) = parse_vless_uuid("01020304-0506-0708-090a-0b0c0d0e0f10") else { assert false; return }
+
+    let b4 = std.bytes.Bytes.new()
+    assert vless_encode_request(uuid, "93.184.216.34", 443, std.bytes.of_str("hi"), mut b4)
+    let v4 = b4.view_of()
+    // 1(ver) + 16(uuid) + 1(addons) + 1(cmd) + 2(port) + 1(atyp) + 4(ip) + 2(payload) = 28
+    assert v4.len() == 28
+    assert v4[0] == 0 && v4[1] == 0x01 && v4[16] == 0x10 && v4[17] == 0 && v4[18] == 1
+    assert v4[19] == 1 && v4[20] == 187 && v4[21] == 1
+    assert v4[22] == 93 && v4[25] == 34 && v4[26] == 'h' && v4[27] == 'i'
+
+    let bd = std.bytes.Bytes.new()
+    assert vless_encode_request(uuid, "example.com", 80, [], mut bd)
+    let vd = bd.view_of()
+    assert vd[21] == 2 && vd[22] == 11 && vd[23] == 'e' && vd[33] == 'm'
+
+    let b6 = std.bytes.Bytes.new()
+    assert vless_encode_request(uuid, "2001:db8::1", 443, [], mut b6)
+    let v6 = b6.view_of()
+    assert v6[21] == 3 && v6.len() == 22 + 16
+}
+
+test "vless response header stripping handles fragmentation and rejects bad version" {
+    let rx = VlessRx.new()
+    let out = std.bytes.Bytes.new()
+    // Response with 3-byte addon + payload "OK!"
+    let wire: Vec<u8> = [0, 3, 0xaa, 0xbb, 0xcc, 'O', 'K', '!']
+    for i in 0..wire.len() {
+        assert rx.feed(wire[i..(i + 1)], mut out)
+    }
+    assert rx.head_done
+    assert out.into_str_lossy() == "OK!"
+
+    // Invalid version byte is rejected
+    let bad = VlessRx.new()
+    let dump = std.bytes.Bytes.new()
+    assert !bad.feed([1, 0], mut dump)
+}

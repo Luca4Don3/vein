@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-@derive(Copy) pub enum OutKind { Direct, Reject, Socks5, Http }
+@derive(Copy) pub enum OutKind { Direct, Reject, Socks5, Http, Shadowsocks, Vless }
 
 pub fn OutKind.name(k: OutKind) -> str {
     match k {
@@ -9,6 +9,19 @@ pub fn OutKind.name(k: OutKind) -> str {
         .Reject => "reject",
         .Socks5 => "socks5",
         .Http => "http",
+        .Shadowsocks => "shadowsocks",
+        .Vless => "vless",
+    }
+}
+
+pub fn OutKind.mihomo_type(k: OutKind) -> str {
+    match k {
+        .Direct => "Direct",
+        .Reject => "Reject",
+        .Socks5 => "Socks5",
+        .Http => "Http",
+        .Shadowsocks => "Shadowsocks",
+        .Vless => "Vless",
     }
 }
 
@@ -19,6 +32,8 @@ pub struct Outbound {
     pub port: u16
     pub user: str
     pub pass: str
+    pub cipher: str
+    pub uuid: str
 }
 
 /// A normalized proxy destination.
@@ -69,6 +84,8 @@ pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
             "reject" => OutKind.Reject,
             "socks5" => OutKind.Socks5,
             "http" => OutKind.Http,
+            "shadowsocks" | "ss" => OutKind.Shadowsocks,
+            "vless" => OutKind.Vless,
             _ => OutKind.Reject,
         }
         outs.push(Outbound {
@@ -78,13 +95,15 @@ pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
             port: c.port,
             user: c.username.clone(),
             pass: c.pass.clone(),
+            cipher: ascii_lower(c.cipher.trim()),
+            uuid: c.uuid.trim().clone(),
         })
     }
     if !has_name(outs, "direct") {
-        outs.push(Outbound { name: "direct".clone(), kind: .Direct, server: "".clone(), port: 0, user: "".clone(), pass: "".clone() })
+        outs.push(Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" })
     }
     if !has_name(outs, "reject") {
-        outs.push(Outbound { name: "reject".clone(), kind: .Reject, server: "".clone(), port: 0, user: "".clone(), pass: "".clone() })
+        outs.push(Outbound { name: "reject", kind: .Reject, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" })
     }
     outs
 }
@@ -102,13 +121,16 @@ test "built-ins are appended and findable" {
     let cfgs: Vec<OutboundCfg> = [
         OutboundCfg { name: "proxy", kind: "socks5", server: "127.0.0.1", port: 1080 },
         OutboundCfg { name: "web", kind: "http", server: "127.0.0.1", port: 8080, username: "u", pass: "p" },
+        OutboundCfg { name: "ss", kind: "shadowsocks", server: "127.0.0.1", port: 8388, cipher: "aes-256-gcm", pass: "secret" },
     ]
     let outs = build_outbounds(cfgs)
-    assert outs.len() == 4
+    assert outs.len() == 5
     let .Some(p) = find_outbound(outs, "proxy") else { assert false; return }
     assert p.kind is .Socks5 && p.port == 1080
     let .Some(w) = find_outbound(outs, "web") else { assert false; return }
     assert w.kind is .Http && w.user == "u"
+    let .Some(s) = find_outbound(outs, "ss") else { assert false; return }
+    assert s.kind is .Shadowsocks && s.cipher == "aes-256-gcm"
     assert find_outbound(outs, "direct") is .Some(_)
     assert find_outbound(outs, "reject") is .Some(_)
     assert find_outbound(outs, "missing") is .None

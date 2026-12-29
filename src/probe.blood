@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+pub const TOKEN_PROBE: u64 = 1 << 58
+
+pub struct ActiveProbe {
+    pub id: u64
+    pub fd: i32
+    pub proxy_name: str
+    pub started_ms: u64
+    pub deadline_ms: u64
+    pub api_session_id: u64
+}
+
+pub struct ProbeManager {
+    pub active: Map<u64, ActiveProbe>
+    pub next_id: u64
+    pub last_sweep_ms: u64
+    pub interval_ms: u64
+}
+
+pub fn ProbeManager.new(interval_ms: u64) -> ProbeManager {
+    ProbeManager {
+        active: Map.new(),
+        next_id: 1,
+        last_sweep_ms: 0,
+        interval_ms: interval_ms,
+    }
+}
+
+priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_id: u64, status: u16, reason: str, body: str) needs { std.sys.Poll, std.sys.Net } {
+    if api_session_id == 0 { return }
+    let held = srv.sessions.remove(api_session_id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    let keep = api_send_reply(mut s, status, reason, body)
+    if keep {
+        sync_interest(mut poll, mut s, srv.buffer)
+        srv.sessions.insert(api_session_id, s)
+    } else {
+        close_fds(mut poll, s)
+        if srv.stats.active > 0 { srv.stats.active -= 1 }
+    }
+}
+
+/// Start a non-blocking TCP connect latency probe for a concrete outbound.
+/// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
+pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let now = now_ms()
+    if ob.kind is .Direct {
+        srv.pm.record_success(ob.name, 1, now)
+        finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
+        return false
+    }
+    if ob.kind is .Reject {
+        finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
+        return false
+    }
+    let .Some(addr) = resolve_addr(ob.server, ob.port, mut srv.resolve_cache) else {
+        srv.pm.record_failure(ob.name, now)
+        finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"resolve failed\"}")
+        return false
+    }
+    let conn = try { std.sys.Net.connect_start(addr)? } catch { std.sys.IoError { .. } => {
+        srv.pm.record_failure(ob.name, now)
+        finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
+        return false
+    } }
+    match conn {
+        .Connected(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            srv.pm.record_success(ob.name, 1, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 200, "OK", "{\"delay\":1}")
+            false
+        },
+        .InProgress(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let pid = srv.probes.next_id
+            srv.probes.next_id += 1
+            if !watch(mut poll, raw, TOKEN_PROBE | pid, std.sys.Interest.of(.Writable)) {
+                close_raw(raw)
+                srv.pm.record_failure(ob.name, now)
+                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"poll register failed\"}")
+                return false
+            }
+            let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
+            srv.probes.active.insert(pid, ActiveProbe {
+                id: pid,
+                fd: raw,
+                proxy_name: ob.name.clone(),
+                started_ms: now,
+                deadline_ms: now + lim,
+                api_session_id: api_session_id,
+            })
+            true
+        },
+    }
+}
+
+/// Handle a writable/error event on an active probe socket.
+pub fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let held = srv.probes.active.remove(pid)
+    let .Some(p) = held else { return }
+    unwatch(mut poll, p.fd)
+    let now = now_ms()
+    let ready = if dead { false } else {
+        let f = std.os.from_raw(p.fd)
+        let ok = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move f)
+        ok
+    }
+    close_raw(p.fd)
+    if ready {
+        let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
+        let delay = if elapsed == 0 { 1 } else { elapsed }
+        srv.pm.record_success(p.proxy_name, delay, now)
+        let body = "{\"delay\":$delay}"
+        finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", body)
+    } else {
+        srv.pm.record_failure(p.proxy_name, now)
+        finish_api_probe(mut srv, mut poll, p.api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
+    }
+}
+
+/// Expire timed-out probes and launch periodic background healthchecks when due.
+pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let now = now_ms()
+    let expired: Vec<u64> = []
+    for pid in srv.probes.active.keys_view() {
+        if srv.probes.active.get_view(pid) is .Some(p) {
+            if now >= p.deadline_ms {
+                expired.push(pid)
+            }
+        }
+    }
+    for pid in expired {
+        let held = srv.probes.active.remove(pid)
+        if held is .Some(p) {
+            unwatch(mut poll, p.fd)
+            close_raw(p.fd)
+            srv.pm.record_failure(p.proxy_name, now)
+            finish_api_probe(mut srv, mut poll, p.api_session_id, 504, "Gateway Timeout", "{\"message\":\"timeout\"}")
+        }
+    }
+    if srv.probes.interval_ms > 0 {
+        let due = srv.probes.last_sweep_ms == 0 || (now >= srv.probes.last_sweep_ms && now - srv.probes.last_sweep_ms >= srv.probes.interval_ms)
+        if due {
+            srv.probes.last_sweep_ms = now
+            let outs = srv.outbounds.clone()
+            for ob in outs {
+                if !(ob.kind is .Direct | .Reject) {
+                    let _ = start_probe(mut srv, mut poll, ob, srv.cfg.timeouts.connect_ms, 0)
+                }
+            }
+        }
+    }
+}

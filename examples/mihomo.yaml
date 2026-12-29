@@ -1,0 +1,71 @@
+# Mihomo-compatible configuration for Vein
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+secret: change-me
+
+dns:
+  enable: true
+  listen: 127.0.0.1:5354
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "+.local"
+  nameserver:
+    - 223.5.5.5
+    - 1.1.1.1:53
+
+hosts:
+  router.lan: 192.168.1.1
+  "*.home.lan": 192.168.1.2
+
+geoip:
+  cn: geoip/cn.txt
+  private: geoip/private.txt
+
+proxies:
+  - name: ss-hk
+    type: ss
+    server: 10.0.0.2
+    port: 8388
+    cipher: aes-256-gcm
+    password: change-me
+  - name: ss2022-jp
+    type: ss
+    server: 10.0.0.3
+    port: 8388
+    cipher: 2022-blake3-aes-256-gcm
+    password: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  - { name: socks-us, type: socks5, server: 10.0.0.4, port: 1080 }
+  - { name: vless-sg, type: vless, server: 10.0.0.5, port: 443, uuid: "550e8400-e29b-41d4-a716-446655440000" }
+
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies:
+      - ss-hk
+      - ss2022-jp
+      - socks-us
+      - vless-sg
+    tolerance: 100
+  - name: Fallback
+    type: fallback
+    proxies: [ss-hk, ss2022-jp, socks-us]
+  - name: Balance
+    type: load-balance
+    strategy: consistent-hashing
+    proxies: [ss-hk, ss2022-jp]
+  - name: Proxy
+    type: select
+    proxies: [Auto, Fallback, Balance, ss-hk, ss2022-jp, socks-us, vless-sg, DIRECT]
+
+rules:
+  - DOMAIN-WILDCARD,*.local,DIRECT
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - GEOIP,private,DIRECT
+  - GEOIP,cn,DIRECT
+  - DST-PORT,25,REJECT
+  - MATCH,Proxy

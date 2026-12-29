@@ -15,6 +15,17 @@ pub const RELAY_READ: u64 = 8192
 
 @derive(Copy) pub enum InKind { Socks5, Http, Mixed, Tproxy, Redirect, Api }
 
+pub fn InKind.name(k: InKind) -> str {
+    match k {
+        .Socks5 => "socks5",
+        .Http => "http",
+        .Mixed => "mixed",
+        .Tproxy => "tproxy",
+        .Redirect => "redirect",
+        .Api => "api",
+    }
+}
+
 @derive(Copy) pub enum Phase {
     Greeting
     SocksAuth
@@ -27,10 +38,15 @@ pub const RELAY_READ: u64 = 8192
     UpSocksRequest
     UpHttp
     Relay
+    UdpAssoc
     ApiRead
+    ApiWait
     ApiWrite
+    ApiWs
     Closing
 }
+
+@derive(Copy) pub enum WsStreamKind { None, Traffic, Connections, Memory }
 
 pub struct Listener {
     pub fd: i32,
@@ -55,11 +71,14 @@ pub struct Session {
     pub client: i32,
     pub upstream: i32,
     pub in_kind: InKind,
+    pub in_name: str,
     pub phase: Phase,
     pub dest: Dest,
     pub out: Option<Outbound>,
+    pub chain: Vec<str>,
     pub matched: str,
     pub src_ip: Option<std.sys.IpAddr>,
+    pub src_port: u16,
     pub auth_user: str,
     pub auth_pass: str,
     pub inbuf: std.bytes.Bytes,
@@ -68,6 +87,17 @@ pub struct Session {
     pub to_client: std.bytes.Bytes,
     pub pending: std.bytes.Bytes,
     pub head_out: std.bytes.Bytes,
+    pub has_ss: bool,
+    pub ss: SsStream,
+    pub has_vless: bool,
+    pub vless_rx: VlessRx,
+    pub udp_client_fd: i32,
+    pub udp_up_fd: i32,
+    pub udp_peer: Option<std.sys.SocketAddr>,
+    pub ws_kind: WsStreamKind,
+    pub ws_last_push_ms: u64,
+    pub ws_prev_up: u64,
+    pub ws_prev_down: u64,
     pub client_eof: bool,
     pub upstream_eof: bool,
     pub client_reg: bool,
@@ -75,6 +105,10 @@ pub struct Session {
     pub is_forward: bool,
     pub established: bool,
     pub close_after_flush: bool,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub start_ms: u64,
+    pub connect_start_ms: u64,
     pub connect_deadline: u64,
     pub sniff_deadline: u64,
     pub last_ms: u64,
@@ -82,11 +116,14 @@ pub struct Session {
 
 pub struct Server {
     pub cfg: Config,
+    pub config_path: str,
     pub rules: RuleSet,
     pub outbounds: Vec<Outbound>,
+    pub pm: ProxyManager,
     pub listeners: Vec<Listener>,
     pub sessions: Map<u64, Session>,
     pub dns: DnsService,
+    pub probes: ProbeManager,
     pub resolve_cache: Map<str, str>,
     pub next_id: u64,
     pub stats: Stats,
@@ -105,11 +142,14 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         client: client,
         upstream: -1,
         in_kind: kind,
+        in_name: "",
         phase: phase,
-        dest: Dest { host: "".clone(), port: 0, ip: .None, literal: false },
+        dest: Dest { host: "", port: 0, ip: .None, literal: false },
         out: .None,
-        matched: "".clone(),
+        chain: [],
+        matched: "",
         src_ip: .None,
+        src_port: 0,
         auth_user: user.clone(),
         auth_pass: pass.clone(),
         inbuf: std.bytes.Bytes.with_capacity(4096),
@@ -118,6 +158,17 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         to_client: std.bytes.Bytes.new(),
         pending: std.bytes.Bytes.new(),
         head_out: std.bytes.Bytes.new(),
+        has_ss: false,
+        ss: SsStream.empty(),
+        has_vless: false,
+        vless_rx: VlessRx.new(),
+        udp_client_fd: -1,
+        udp_up_fd: -1,
+        udp_peer: .None,
+        ws_kind: .None,
+        ws_last_push_ms: 0,
+        ws_prev_up: 0,
+        ws_prev_down: 0,
         client_eof: false,
         upstream_eof: false,
         client_reg: false,
@@ -125,6 +176,10 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         is_forward: false,
         established: false,
         close_after_flush: false,
+        up_bytes: 0,
+        down_bytes: 0,
+        start_ms: 0,
+        connect_start_ms: 0,
         connect_deadline: 0,
         sniff_deadline: 0,
         last_ms: 0,
@@ -132,7 +187,7 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
 }
 
 test "new sessions allocate buffers on demand" {
-    let s = Session.new(1, -1, .Mixed, "".clone(), "".clone())
+    let s = Session.new(1, -1, .Mixed, "", "")
     assert s.inbuf.cap() == 4096
     assert s.hs_in.cap() == 0
     assert s.to_up.cap() == 0
@@ -161,9 +216,10 @@ priv fn new_stats() -> Stats {
     Stats { accepted: 0, active: 0, rejected: 0, failed: 0, up_bytes: 0, down_bytes: 0, by_out: Map.new() }
 }
 
-pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { ConfigError, std.sys.IoError } {
-    let rules = build_rules(cfg.rules, move geo, "direct")?
+pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { ConfigError, std.sys.IoError } {
+    let rules = build_rules_with_providers(cfg.rules, move geo, move providers, "direct")?
     let outbounds = build_outbounds(cfg.outbounds)
+    let pm = build_proxy_manager(cfg.proxy_groups, outbounds, cfg.mode)?
     let dns = open(cfg.dns, cfg.timeouts.dns_ms)?
     let listeners: Vec<Listener> = []
     for ib in cfg.inbounds {
@@ -173,12 +229,12 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, mut poll: std.sys.
         let raw = std.os.into_raw(move fd)
         if !set_nonblocking_raw(raw) {
             close_raw(raw)
-            fail std.sys.io(std.sys.IoKind.Invalid, ib.name.clone())
+            fail std.sys.io(std.sys.IoKind.Invalid, ib.name)
         }
         let idx = listeners.len()
         if !watch(mut poll, raw, TOKEN_LISTENER | idx, std.sys.Interest.of(.Readable)) {
             close_raw(raw)
-            fail std.sys.io(std.sys.IoKind.Invalid, ib.name.clone())
+            fail std.sys.io(std.sys.IoKind.Invalid, ib.name)
         }
         listeners.push(Listener {
             fd: raw,
@@ -201,7 +257,7 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, mut poll: std.sys.
             close_raw(raw)
             fail std.sys.io(std.sys.IoKind.Invalid, "api")
         }
-        listeners.push(Listener { fd: raw, kind: .Api, name: "api".clone(), user: "".clone(), pass: "".clone() })
+        listeners.push(Listener { fd: raw, kind: .Api, name: "api", user: "", pass: "" })
     }
     if dns.enabled {
         if !watch(mut poll, dns.fd, TOKEN_DNS_SERVER, std.sys.Interest.of(.Readable)) {
@@ -211,11 +267,14 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, mut poll: std.sys.
     let buffer = std.num.clamp(cfg.timeouts.buffer_kib, 8, 1024) * 1024
     Server {
         cfg: cfg,
+        config_path: "",
         rules: rules,
         outbounds: outbounds,
+        pm: pm,
         listeners: listeners,
         sessions: Map.new(),
         dns: dns,
+        probes: ProbeManager.new(cfg.timeouts.probe_interval_ms),
         resolve_cache: Map.new(),
         next_id: 1,
         stats: new_stats(),
@@ -228,7 +287,7 @@ priv fn token_of(id: u64, upstream: bool) -> u64 {
 }
 
 priv fn client_interest(s: Session, cap: u64) -> std.sys.Interest {
-    let readable = if s.phase is .Closing | .ApiWrite { false } else {
+    let readable = if s.phase is .Closing | .ApiWrite | .ApiWait { false } else {
         if s.client_eof { false } else {
             if s.phase is .Relay {
                 s.to_up.len() < cap
@@ -294,6 +353,14 @@ pub fn close_fds(mut poll: std.sys.Poller, s: Session) needs { std.sys.Poll, std
         if s.upstream_reg { unwatch(mut poll, s.upstream) }
         close_raw(s.upstream)
     }
+    if s.udp_client_fd >= 0 {
+        unwatch(mut poll, s.udp_client_fd)
+        close_raw(s.udp_client_fd)
+    }
+    if s.udp_up_fd >= 0 {
+        unwatch(mut poll, s.udp_up_fd)
+        close_raw(s.udp_up_fd)
+    }
 }
 
 pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
@@ -304,10 +371,11 @@ pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
     }
 }
 
-priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     if idx >= srv.listeners.len() { return }
     let fd = srv.listeners[idx].fd
     let kind = srv.listeners[idx].kind
+    let lname = srv.listeners[idx].name.clone()
     let user = srv.listeners[idx].user.clone()
     let pass = srv.listeners[idx].pass.clone()
     loop {
@@ -323,8 +391,14 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { 
         let id = srv.next_id
         srv.next_id += 1
         let sess = Session.new(id, raw, kind, user, pass)
-        sess.last_ms = now_ms()
-        if peer_addr(raw) is .Some(peer) { sess.src_ip = .Some(peer.ip()) }
+        sess.in_name = lname.clone()
+        let now = now_ms()
+        sess.last_ms = now
+        sess.start_ms = now
+        if peer_addr(raw) is .Some(peer) {
+            sess.src_ip = .Some(peer.ip())
+            sess.src_port = peer.port()
+        }
         if kind is .Tproxy | .Redirect {
             let .Some(orig) = original_dst(raw, kind) else {
                 close_raw(raw)
@@ -348,7 +422,7 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { 
     }
 }
 
-pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.os.Libc } {
+pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
@@ -372,18 +446,26 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller) -> std.sys.IoError needs {
                 if srv.dns.enabled {
                     on_upstream_reply(mut srv.dns, mut poll, raw & (TOKEN_DNS - 1))
                 }
+            } else if raw & TOKEN_UDP_CLIENT != 0 {
+                on_udp_client(mut srv, raw & (TOKEN_UDP_CLIENT - 1))
+            } else if raw & TOKEN_UDP_UPSTREAM != 0 {
+                on_udp_upstream(mut srv, raw & (TOKEN_UDP_UPSTREAM - 1))
+            } else if raw & TOKEN_PROBE != 0 {
+                on_probe_event(mut srv, mut poll, raw & (TOKEN_PROBE - 1), dead)
             } else {
                 handle_session(mut srv, mut poll, raw, readable, writable, dead)
             }
         }
         expire_sessions(mut srv, mut poll)
+        probe_tick(mut srv, mut poll)
+        ws_tick(mut srv, mut poll)
         if srv.dns.enabled {
             expire(mut srv.dns, mut poll, now_ms())
         }
     }
 }
 
-priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     let id = raw >> 1
     let is_upstream = (raw & 1) == 1
     let held = srv.sessions.remove(id)
@@ -416,8 +498,11 @@ pub fn Phase.name(p: Phase) -> str {
         .UpSocksRequest => "up_socks_req",
         .UpHttp => "up_http",
         .Relay => "relay",
+        .UdpAssoc => "udp_assoc",
         .ApiRead => "api_read",
+        .ApiWait => "api_wait",
         .ApiWrite => "api_write",
+        .ApiWs => "api_ws",
         .Closing => "closing",
     }
 }

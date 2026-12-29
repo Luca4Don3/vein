@@ -20,12 +20,12 @@ priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     let last = hay.len() - needle.len()
     let i = from
     while i <= last {
-        let hit = true
-        for k in 0..needle.len() {
+        let hit = for k in 0..needle.len() {
             if hay[i + k] != needle[k] {
-                hit = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if hit {
             return .Some(i)
@@ -86,7 +86,7 @@ priv fn parse_forward_target(target: str) -> Option<(str, u16, str)> {
     let rest = target[7..]
     let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
     let authority = rest[0..slash].clone()
-    let path = if slash == rest.len() { "/".clone() } else { rest[slash..].clone() }
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
     let .Some(pair) = split_authority(authority, 80) else { return .None }
     .Some((pair.0, pair.1, path))
 }
@@ -144,11 +144,10 @@ pub fn parse_http_request(buf: [u8]) -> HttpResult {
     pub consumed: u64
 }
 
-pub enum HttpReplyResult { NeedMore, Bad, Ok(HttpReply) }
+@derive(Copy) pub enum HttpReplyResult { NeedMore, Bad, Ok(HttpReply) }
 
 pub fn parse_http_response(buf: [u8]) -> HttpReplyResult {
     let .Some(end) = header_end(buf) else { return .NeedMore }
-    let head = buf[0..(end - 4)]
     let .Some(first_crlf) = find_bytes(buf, [13, 10], 0) else { return .Bad }
     let line = bytes_text(buf[0..first_crlf]).trim()
     if !starts_with_ignore_ascii(line, "HTTP/") {

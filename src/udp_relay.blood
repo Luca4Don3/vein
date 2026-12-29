@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+pub const TOKEN_UDP_CLIENT: u64 = 1 << 60
+pub const TOKEN_UDP_UPSTREAM: u64 = 1 << 59
+
+priv fn bind_ephemeral_udp(bind_ip: std.sys.Ipv4Addr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
+    let addr = std.sys.SocketAddr.v4(bind_ip, 0)
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(addr)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let raw = std.os.into_raw(move fd)
+    if !set_nonblocking_raw(raw) {
+        close_raw(raw)
+        return .None
+    }
+    let .Some(bound) = getsockname_addr(raw) else {
+        close_raw(raw)
+        return .None
+    }
+    .Some((raw, bound))
+}
+
+/// Start a SOCKS5 UDP ASSOCIATE relay for session `s`.
+pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    let bind_ip = if s.src_ip is .Some(.V4(v4)) {
+        let oct = v4.octets()
+        if oct[0] == 127 {
+            std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        } else {
+            std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+        }
+    } else {
+        std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    }
+    let .Some(c_pair) = bind_ephemeral_udp(bind_ip) else {
+        s.to_client.push_bytes(reply(1))
+        s.close_after_flush = true
+        s.phase = .Closing
+        return true
+    }
+    let any_ip = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let .Some(u_pair) = bind_ephemeral_udp(any_ip) else {
+        close_raw(c_pair.0)
+        s.to_client.push_bytes(reply(1))
+        s.close_after_flush = true
+        s.phase = .Closing
+        return true
+    }
+    if !watch(mut poll, c_pair.0, TOKEN_UDP_CLIENT | s.id, std.sys.Interest.of(.Readable)) {
+        close_raw(c_pair.0)
+        close_raw(u_pair.0)
+        s.to_client.push_bytes(reply(1))
+        s.close_after_flush = true
+        s.phase = .Closing
+        return true
+    }
+    if !watch(mut poll, u_pair.0, TOKEN_UDP_UPSTREAM | s.id, std.sys.Interest.of(.Readable)) {
+        unwatch(mut poll, c_pair.0)
+        close_raw(c_pair.0)
+        close_raw(u_pair.0)
+        s.to_client.push_bytes(reply(1))
+        s.close_after_flush = true
+        s.phase = .Closing
+        return true
+    }
+    s.udp_client_fd = c_pair.0
+    s.udp_up_fd = u_pair.0
+    s.phase = .UdpAssoc
+    s.established = true
+    s.to_client.push_bytes(reply_with_addr(0, c_pair.1))
+    true
+}
+
+/// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP & UDP rules).
+pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let held = srv.sessions.remove(id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    if s.udp_client_fd < 0 || s.udp_up_fd < 0 {
+        srv.sessions.insert(id, s)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(65535)
+    let f = std.os.from_raw(s.udp_client_fd)
+    let got: Option<std.sys.DatagramInfo> = try { .Some(std.sys.Net.recv_from(f, mut buf, 65535)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move f)
+    if got is .Some(info) {
+        if info.len > 0 {
+            s.last_ms = now_ms()
+            s.udp_peer = .Some(info.addr)
+            let raw = buf.view_of()[0..info.len]
+            if parse_udp_packet(raw) is .Some(pkt) {
+                let dest = dest_for_socks(pkt.host, pkt.port, pkt.ip)
+                if dest.ip is .Some(ip) {
+                    if srv.dns.fake_ip.lookup(ip) is .Some(real_host) {
+                        dest = Dest { host: real_host, port: dest.port, ip: .None, literal: false }
+                    }
+                }
+                let dec = match srv.pm.mode {
+                    .Direct => Decision { outbound: "direct", matched: "MODE,DIRECT" },
+                    .Global => Decision { outbound: srv.pm.global_target.clone(), matched: "MODE,GLOBAL" },
+                    .Rule => decide_ctx(srv.rules, MatchContext {
+                        host: dest.host.clone(),
+                        dest_ip: dest.ip,
+                        src_ip: s.src_ip,
+                        port: dest.port,
+                        src_port: s.src_port,
+                        in_name: s.in_name.clone(),
+                        in_type: s.in_kind.name(),
+                        network: "udp",
+                    }),
+                }
+                s.matched = dec.matched.clone()
+                let resolved = srv.pm.resolve(dec.outbound, dest.host, srv.outbounds)
+                let out = resolved.0
+                if out.kind is .Reject {
+                    srv.stats.rejected += 1
+                } else {
+                    if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
+                        let payload = raw[pkt.payload_offset..]
+                        let uf = std.os.from_raw(s.udp_up_fd)
+                        let sent = try { std.sys.Net.send_to(uf, target_addr, payload)? } catch { std.sys.IoError { .. } => 0 }
+                        let _ = std.os.into_raw(move uf)
+                        srv.stats.up_bytes += sent
+                        s.up_bytes += sent
+                    }
+                }
+            }
+        }
+    }
+    srv.sessions.insert(id, s)
+}
+
+/// Forward one UDP reply from destination -> SOCKS5 client wrapped in a SOCKS5 UDP header.
+pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock } {
+    let held = srv.sessions.remove(id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    if s.udp_client_fd < 0 || s.udp_up_fd < 0 {
+        srv.sessions.insert(id, s)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(65535)
+    let uf = std.os.from_raw(s.udp_up_fd)
+    let got: Option<std.sys.DatagramInfo> = try { .Some(std.sys.Net.recv_from(uf, mut buf, 65535)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move uf)
+    if got is .Some(info) {
+        if info.len > 0 {
+            s.last_ms = now_ms()
+            if s.udp_peer is .Some(peer) {
+                let wrapped = build_udp_packet(info.addr, buf.view_of()[0..info.len])
+                let cf = std.os.from_raw(s.udp_client_fd)
+                let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                let _ = std.os.into_raw(move cf)
+                let _ = sent
+                srv.stats.down_bytes += info.len
+                s.down_bytes += info.len
+            }
+        }
+    }
+    srv.sessions.insert(id, s)
+}

@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+@derive(Copy)
+pub enum GroupKind {
+    Select
+    Fallback
+    LoadBalance
+    UrlTest
+}
+
+pub fn GroupKind.name(k: GroupKind) -> str {
+    match k {
+        .Select => "Selector",
+        .Fallback => "Fallback",
+        .LoadBalance => "LoadBalance",
+        .UrlTest => "URLTest",
+    }
+}
+
+@derive(Copy)
+pub enum RoutingMode {
+    Rule
+    Global
+    Direct
+}
+
+pub fn RoutingMode.name(m: RoutingMode) -> str {
+    match m {
+        .Rule => "rule",
+        .Global => "global",
+        .Direct => "direct",
+    }
+}
+
+pub fn parse_mode(text: str) -> Option<RoutingMode> {
+    let s = ascii_lower(text.trim())
+    if s == "rule" {
+        .Some(.Rule)
+    } else if s == "global" {
+        .Some(.Global)
+    } else if s == "direct" {
+        .Some(.Direct)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_group_kind(text: str) -> Option<GroupKind> {
+    let s = ascii_lower(text.trim().replace("-", "_"))
+    if s == "select" || s == "selector" {
+        .Some(.Select)
+    } else if s == "fallback" {
+        .Some(.Fallback)
+    } else if s == "load_balance" || s == "loadbalance" {
+        .Some(.LoadBalance)
+    } else if s == "url_test" || s == "urltest" {
+        .Some(.UrlTest)
+    } else {
+        .None
+    }
+}
+
+pub struct ProxyGroup {
+    pub name: str
+    pub kind: GroupKind
+    pub proxies: Vec<str>
+    pub selected: str
+    pub rr_index: u64
+    pub strategy: str
+    pub tolerance_ms: u64
+}
+
+@derive(Copy)
+pub struct ProxyHealth {
+    pub alive: bool
+    pub delay_ms: u64
+    pub failures: u64
+    pub last_check_ms: u64
+}
+
+pub struct ProxyManager {
+    pub groups: Map<str, ProxyGroup>
+    pub group_order: Vec<str>
+    pub health: Map<str, ProxyHealth>
+    pub mode: RoutingMode
+    pub global_target: str
+}
+
+priv fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+pub fn build_proxy_manager(cfgs: Vec<ProxyGroupCfg>, outbounds: Vec<Outbound>, mode_text: str) -> ProxyManager fails { ConfigError } {
+    let .Some(mode) = parse_mode(mode_text) else { fail ConfigError { msg: "unsupported mode: $mode_text (expected rule, global, or direct)" } }
+    let groups: Map<str, ProxyGroup> = Map.new()
+    let order: Vec<str> = []
+    for c in cfgs {
+        let .Some(kind) = parse_group_kind(c.kind) else { fail ConfigError { msg: "proxy group ${c.name}: unsupported kind ${c.kind}" } }
+        if c.proxies.len() == 0 {
+            fail ConfigError { msg: "proxy group ${c.name}: must list at least one proxy" }
+        }
+        let selected = c.proxies[0].clone()
+        let strat = ascii_lower(c.strategy.trim())
+        groups.insert(c.name.clone(), ProxyGroup {
+            name: c.name.clone(),
+            kind: kind,
+            proxies: c.proxies.clone(),
+            selected: selected,
+            rr_index: 0,
+            strategy: if strat.len() == 0 { "round-robin" } else { strat },
+            tolerance_ms: c.tolerance_ms,
+        })
+        order.push(c.name.clone())
+    }
+    let health: Map<str, ProxyHealth> = Map.new()
+    for o in outbounds {
+        health.insert(o.name.clone(), ProxyHealth { alive: true, delay_ms: 0, failures: 0, last_check_ms: 0 })
+    }
+    let global_target = if groups.contains("GLOBAL") {
+        "GLOBAL"
+    } else if order.len() > 0 {
+        order[0].clone()
+    } else {
+        let pick = "direct"
+        for o in outbounds {
+            if !(o.kind is .Direct | .Reject) {
+                pick = o.name.clone()
+                break
+            }
+        }
+        pick
+    }
+    ProxyManager {
+        groups: groups,
+        group_order: order,
+        health: health,
+        mode: mode,
+        global_target: global_target,
+    }
+}
+
+pub fn ProxyManager.is_alive(pm: ProxyManager, name: str) -> bool {
+    if pm.health.get_view(name) is .Some(h) {
+        h.alive
+    } else {
+        true
+    }
+}
+
+pub fn ProxyManager.delay_of(pm: ProxyManager, name: str) -> u64 {
+    if pm.health.get_view(name) is .Some(h) {
+        h.delay_ms
+    } else {
+        0
+    }
+}
+
+pub fn ProxyManager.record_success(mut pm: ProxyManager, name: str, delay_ms: u64, now: u64) {
+    let d = if delay_ms == 0 { 1 } else { delay_ms }
+    pm.health.insert(name.clone(), ProxyHealth { alive: true, delay_ms: d, failures: 0, last_check_ms: now })
+}
+
+pub fn ProxyManager.record_failure(mut pm: ProxyManager, name: str, now: u64) {
+    let prev = pm.health.get_cloned(name) ?? ProxyHealth { alive: true, delay_ms: 0, failures: 0, last_check_ms: 0 }
+    pm.health.insert(name.clone(), ProxyHealth {
+        alive: false,
+        delay_ms: 0,
+        failures: prev.failures + 1,
+        last_check_ms: now,
+    })
+}
+
+pub fn ProxyManager.select_proxy(mut pm: ProxyManager, group_name: str, proxy_name: str) -> bool {
+    let held = pm.groups.remove(group_name)
+    let .Some(g) = held else { return false }
+    let found = for p in g.proxies {
+        if p == proxy_name {
+            break true
+        }
+    } else {
+        false
+    }
+    if found {
+        g.selected = proxy_name.clone()
+    }
+    pm.groups.insert(group_name.clone(), g)
+    found
+}
+
+/// Pick the next member name for a proxy group and update its state.
+priv fn pick_group_member(mut pm: ProxyManager, group_name: str, host: str) -> Option<str> {
+    let held = pm.groups.remove(group_name)
+    let .Some(g) = held else { return .None }
+    let chosen = ""
+    if g.proxies.len() == 0 {
+        pm.groups.insert(group_name.clone(), g)
+        return .None
+    }
+    match g.kind {
+        .Select => {
+            chosen = g.selected.clone()
+        },
+        .Fallback => {
+            chosen = g.proxies[0].clone()
+            for p in g.proxies {
+                if pm.is_alive(p) {
+                    chosen = p.clone()
+                    break
+                }
+            }
+            g.selected = chosen.clone()
+        },
+        .LoadBalance => {
+            let alive_list: Vec<str> = []
+            for p in g.proxies {
+                if pm.is_alive(p) {
+                    alive_list.push(p.clone())
+                }
+            }
+            let pool = if alive_list.len() > 0 { alive_list } else { g.proxies.clone() }
+            let idx = if g.strategy == "consistent-hashing" || g.strategy == "sticky" {
+                fnv1a_hash(host) % pool.len()
+            } else {
+                let cur = g.rr_index % pool.len()
+                g.rr_index += 1
+                cur
+            }
+            chosen = pool[idx].clone()
+            g.selected = chosen.clone()
+        },
+        .UrlTest => {
+            let best_name = g.proxies[0].clone()
+            let best_delay: u64 = 1_000_000_000
+            let found_alive = false
+            for p in g.proxies {
+                if !pm.is_alive(p) { continue }
+                let d = pm.delay_of(p)
+                let score = if d == 0 { 500_000 } else { d }
+                if !found_alive || score < best_delay {
+                    best_name = p.clone()
+                    best_delay = score
+                    found_alive = true
+                }
+            }
+            if found_alive && pm.is_alive(g.selected) {
+                let cur_d = pm.delay_of(g.selected)
+                let cur_score = if cur_d == 0 { 500_000 } else { cur_d }
+                if best_delay + g.tolerance_ms >= cur_score {
+                    best_name = g.selected.clone()
+                }
+            }
+            chosen = best_name
+            g.selected = chosen.clone()
+        },
+    }
+    pm.groups.insert(group_name.clone(), g)
+    .Some(chosen)
+}
+
+/// Resolve a target (outbound or proxy group) to a concrete `Outbound` plus the resolution chain.
+pub fn ProxyManager.resolve(mut pm: ProxyManager, target: str, host: str, outbounds: Vec<Outbound>) -> (Outbound, Vec<str>) {
+    let chain: Vec<str> = []
+    let cur = target.clone()
+    let depth: u64 = 0
+    while depth < 16 {
+        chain.push(cur.clone())
+        if pm.groups.contains(cur) {
+            let .Some(next) = pick_group_member(mut pm, cur, host) else { break }
+            cur = next
+            depth += 1
+        } else {
+            if find_outbound(outbounds, cur) is .Some(ob) {
+                return (ob, chain)
+            }
+            break
+        }
+    }
+    let fallback = find_outbound(outbounds, "direct") ?? Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "" }
+    (fallback, chain)
+}
+
+test "select, fallback, load-balance and url-test groups" {
+    let outs = build_outbounds([
+        OutboundCfg { name: "hk", kind: "socks5", server: "127.0.0.1", port: 1081 },
+        OutboundCfg { name: "jp", kind: "socks5", server: "127.0.0.1", port: 1082 },
+        OutboundCfg { name: "us", kind: "socks5", server: "127.0.0.1", port: 1083 },
+    ])
+    let cfgs: Vec<ProxyGroupCfg> = [
+        ProxyGroupCfg { name: "Proxy", kind: "select", proxies: ["Auto", "hk", "jp"] },
+        ProxyGroupCfg { name: "Auto", kind: "url-test", proxies: ["hk", "jp", "us"], tolerance_ms: 20 },
+        ProxyGroupCfg { name: "Failover", kind: "fallback", proxies: ["hk", "jp"] },
+        ProxyGroupCfg { name: "LB", kind: "load-balance", proxies: ["hk", "jp"], strategy: "round-robin" },
+    ]
+    let pm = build_proxy_manager(cfgs, outs, "rule")?
+
+    // URLTest picks lowest delay
+    pm.record_success("hk", 120, 1000)
+    pm.record_success("jp", 40, 1000)
+    pm.record_success("us", 200, 1000)
+    let r1 = pm.resolve("Proxy", "example.com", outs)
+    assert r1.0.name == "jp"
+    assert r1.1.len() == 3
+
+    // Select switches manually
+    assert pm.select_proxy("Proxy", "hk")
+    let r2 = pm.resolve("Proxy", "example.com", outs)
+    assert r2.0.name == "hk"
+    assert !pm.select_proxy("Proxy", "nonexistent")
+
+    // Fallback skips failed proxy
+    pm.record_failure("hk", 2000)
+    let r3 = pm.resolve("Failover", "example.com", outs)
+    assert r3.0.name == "jp"
+
+    // LoadBalance round-robins across alive proxies (hk is dead, so only jp; revive hk first)
+    pm.record_success("hk", 50, 3000)
+    let r4 = pm.resolve("LB", "a.com", outs)
+    let r5 = pm.resolve("LB", "b.com", outs)
+    assert r4.0.name == "hk" && r5.0.name == "jp"
+}
+
+test "load-balance consistent-hashing wraps without overflow" {
+    let outs = build_outbounds([
+        OutboundCfg { name: "hk", kind: "socks5", server: "127.0.0.1", port: 1081 },
+        OutboundCfg { name: "jp", kind: "socks5", server: "127.0.0.1", port: 1082 },
+        OutboundCfg { name: "us", kind: "socks5", server: "127.0.0.1", port: 1083 },
+    ])
+    let cfgs: Vec<ProxyGroupCfg> = [
+        ProxyGroupCfg { name: "CH", kind: "load-balance", proxies: ["hk", "jp", "us"], strategy: "consistent-hashing" },
+    ]
+    let pm = build_proxy_manager(cfgs, outs, "rule")?
+    let a1 = pm.resolve("CH", "very-long-hostname-for-fnv1a.example.com", outs)
+    let a2 = pm.resolve("CH", "very-long-hostname-for-fnv1a.example.com", outs)
+    assert a1.0.name == a2.0.name
+    let b1 = pm.resolve("CH", "another-domain-check.org", outs)
+    let b2 = pm.resolve("CH", "another-domain-check.org", outs)
+    assert b1.0.name == b2.0.name
+}

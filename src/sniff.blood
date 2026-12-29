@@ -105,7 +105,7 @@ pub fn http_host(buf: [u8]) -> Option<str> {
 }
 
 /// Extract the first question name from a DNS message.
-pub fn dns_qname(buf: [u8]) -> Option<str> {
+priv fn dns_qname(buf: [u8]) -> Option<str> {
     if buf.len() < 13 {
         return .None
     }

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Compute RFC 6455 §1.3 `Sec-WebSocket-Accept` value from a client's `Sec-WebSocket-Key`.
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}$WS_GUID"
+    let digest = std.crypto.sha1(std.bytes.of_str(combined))
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// Inspect raw HTTP request headers and return `Sec-WebSocket-Key` if this is a WebSocket upgrade.
+pub fn ws_request_key(head_bytes: [u8]) -> Option<str> {
+    let text = bytes_text(head_bytes)
+    let is_ws = false
+    let key = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if starts_with_ignore_ascii(t, "upgrade:") {
+            let v = ascii_lower(t[8..].trim())
+            if v == "websocket" {
+                is_ws = true
+            }
+        } else if starts_with_ignore_ascii(t, "sec-websocket-key:") {
+            key = t[18..].trim().clone()
+        }
+    }
+    if is_ws && key.len() > 0 {
+        .Some(key)
+    } else {
+        .None
+    }
+}
+
+/// Build the HTTP/1.1 101 Switching Protocols response for a WebSocket upgrade.
+pub fn ws_handshake_response(client_key: str) -> Vec<u8> {
+    let accept = ws_accept_key(client_key)
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n\r\n")
+    out.into_vec()
+}
+
+/// Encode an unmasked server-to-client RFC 6455 frame (`FIN=1 | opcode`).
+pub fn ws_encode_frame(opcode: u8, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(0x80u8 | (opcode & 0x0fu8))
+    let len = payload.len()
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(126u8)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(len)
+    }
+    if len > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+pub fn ws_encode_text(text: str, mut out: std.bytes.Bytes) {
+    ws_encode_frame(0x01u8, std.bytes.of_str(text), mut out)
+}
+
+pub fn ws_encode_pong(payload: [u8], mut out: std.bytes.Bytes) {
+    ws_encode_frame(0x0au8, payload, mut out)
+}
+
+pub fn ws_encode_close(mut out: std.bytes.Bytes) {
+    ws_encode_frame(0x08u8, [], mut out)
+}
+
+pub enum WsClientMsg {
+    NeedMore
+    Text
+    Ping { payload: Vec<u8> }
+    Pong
+    Close
+    Invalid
+}
+
+/// Decode and consume one RFC 6455 client frame from `buf`.
+pub fn ws_decode_client_frame(mut buf: std.bytes.Bytes) -> WsClientMsg {
+    let view = buf.view_of()
+    if view.len() < 2 {
+        return .NeedMore
+    }
+    let opcode = view[0] & 0x0fu8
+    let masked = (view[1] & 0x80u8) != 0
+    let len7 = (view[1] & 0x7fu8).to_u64()
+    let pos: u64 = 2
+    let payload_len: u64 = 0
+    if len7 < 126 {
+        payload_len = len7
+    } else if len7 == 126 {
+        if view.len() < 4 { return .NeedMore }
+        payload_len = std.bytes.load_u16_be(view, 2).to_u64()
+        pos = 4
+    } else {
+        if view.len() < 10 { return .NeedMore }
+        payload_len = std.bytes.load_u64_be(view, 2)
+        if payload_len > 1_048_576 { return .Invalid }
+        pos = 10
+    }
+    let mask_at = pos
+    if masked { pos += 4 }
+    let total = pos + payload_len
+    if view.len() < total {
+        return .NeedMore
+    }
+    if opcode == 0x08u8 {
+        buf.consume(total)
+        return .Close
+    }
+    if opcode == 0x09u8 {
+        let p: Vec<u8> = []
+        for i in 0..payload_len {
+            let b = view[pos + i]
+            p.push(if masked { b ^ view[mask_at + (i & 3)] } else { b })
+        }
+        buf.consume(total)
+        return .Ping { payload: p }
+    }
+    if opcode == 0x0au8 {
+        buf.consume(total)
+        return .Pong
+    }
+    buf.consume(total)
+    .Text
+}
+
+test "rfc 6455 accept key matches spec vector" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "ws_request_key detects websocket upgrade" {
+    let req = std.bytes.of_str("GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    assert ws_request_key(req) is .Some("dGhlIHNhbXBsZSBub25jZQ==")
+    let plain = std.bytes.of_str("GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n")
+    assert ws_request_key(plain) is .None
+}
+
+test "ws frame encode and masked client ping/close decode" {
+    let out = std.bytes.Bytes.new()
+    ws_encode_text("{\"up\":1,\"down\":2}", mut out)
+    let v = out.view_of()
+    assert v[0] == 0x81u8 && v[1] == 17u8 && v.len() == 19
+
+    // Medium frame (>= 126 bytes uses 16-bit extended length)
+    let med = std.bytes.Bytes.with_capacity(200)
+    for _i in 0..200 { med.push_byte('a') }
+    let mout = std.bytes.Bytes.new()
+    ws_encode_frame(0x01u8, med.view_of(), mut mout)
+    let mv = mout.view_of()
+    assert mv[0] == 0x81u8 && mv[1] == 126u8 && mv[2] == 0u8 && mv[3] == 200u8 && mv.len() == 204
+
+    // Masked client Ping frame with payload "hi" and mask [1, 2, 3, 4]
+    let inbuf = std.bytes.Bytes.new()
+    inbuf.push_bytes([0x89u8, 0x82u8, 1u8, 2u8, 3u8, 4u8, ('h' ^ 1u8), ('i' ^ 2u8)])
+    match ws_decode_client_frame(mut inbuf) {
+        .Ping { payload } => assert payload.len() == 2 && payload[0] == 'h' && payload[1] == 'i',
+        _ => assert false,
+    }
+    assert inbuf.len() == 0
+
+    // Masked client Close frame
+    inbuf.push_bytes([0x88u8, 0x80u8, 0u8, 0u8, 0u8, 0u8])
+    assert ws_decode_client_frame(mut inbuf) is .Close
+}

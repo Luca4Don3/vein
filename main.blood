@@ -6,7 +6,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: vein CONFIG.json")
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 0 {
         usage()
@@ -27,27 +27,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
             return 1
         },
     }
-    let geo: Map<str, Vec<Cidr>> = Map.new()
-    for tag in cfg.geoip.keys_view() {
-        let file = (cfg.geoip.get_view(tag) ?? "").to_owned()
-        let text = try { std.sys.Fs.read_text(file)? } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("vein: geoip $tag: $path ($kind)")
-                return 1
-            },
-            std.Malformed { at } => {
-                std.sys.Stdio.eprintln("vein: geoip $tag: malformed at $at")
-                return 1
-            },
-        }
-        let nets = try { parse_cidr_lines(text)? } catch {
-            std.Malformed { at } => {
-                std.sys.Stdio.eprintln("vein: geoip $tag: bad CIDR at $at")
-                return 1
-            },
-        }
-        geo.insert(tag.clone(), nets)
+    let tables_opt: Option<(Map<str, Vec<Cidr>>, Map<str, RuleProviderData>)> = try { .Some(load_external_tables(cfg)?) } catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.eprintln("vein: $msg")
+            return 1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("vein: external table $path ($kind)")
+            return 1
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("vein: bad CIDR at $at")
+            return 1
+        },
     }
+    let .Some(tables) = tables_opt else { return 1 }
+    let geo = tables.0
+    let providers = tables.1
     let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("vein: poll: $kind")
@@ -55,7 +51,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         },
     }
     let .Some(poll) = poll_opt else { return 1 }
-    let server_opt: Option<Server> = try { .Some(start(cfg, move geo, mut poll)?) } catch {
+    let server_opt: Option<Server> = try { .Some(start(cfg, move geo, move providers, mut poll)?) } catch {
         ConfigError { msg } => {
             std.sys.Stdio.eprintln("vein: $msg")
             std.sys.Poll.close(mut poll) ?? ()
@@ -68,7 +64,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         },
     }
     let .Some(srv) = server_opt else { return 1 }
-    std.sys.Stdio.eprintln("vein: ready")
+    srv.config_path = path
+    std.sys.Stdio.eprintln("vein: ready (mode=${srv.pm.mode.name()})")
     let err = run(mut srv, mut poll)
     std.sys.Stdio.eprintln("vein: stopped ($err)")
     1

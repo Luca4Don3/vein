@@ -23,6 +23,95 @@ pub struct PendingDns {
     pub started_ms: u64,
 }
 
+/// Mihomo-style Fake-IP allocator (`198.18.0.1/16` by default).
+pub struct FakeIpPool {
+    pub enabled: bool,
+    pub base: u32,
+    pub size: u32,
+    pub next_offset: u32,
+    pub ip_to_host: Map<u32, str>,
+    pub host_to_ip: Map<str, u32>,
+    pub filters: Vec<str>,
+}
+
+pub fn FakeIpPool.disabled() -> FakeIpPool {
+    FakeIpPool {
+        enabled: false,
+        base: 0,
+        size: 0,
+        next_offset: 2,
+        ip_to_host: Map.new(),
+        host_to_ip: Map.new(),
+        filters: [],
+    }
+}
+
+pub fn FakeIpPool.build(enabled: bool, range_text: str, filters_raw: Vec<str>) -> FakeIpPool fails { ConfigError } {
+    if !enabled {
+        return FakeIpPool.disabled()
+    }
+    let text = if range_text.trim().len() == 0 { "198.18.0.1/16" } else { range_text.trim() }
+    let cidr = try { parse_cidr(text)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad dns.fake_ip_range: $text" } }
+    if cidr.v6 || cidr.bits < 8 || cidr.bits > 28 {
+        fail ConfigError { msg: "dns.fake_ip_range must be an IPv4 CIDR between /8 and /28: $text" }
+    }
+    let host_bits: u64 = 32 - cidr.bits.to_u64()
+    let mask: u64 = ((1u64 << host_bits) - 1) ^ 0xffff_ffff
+    let base = (cidr.hi & mask).to_u32()
+    let size = (1u64 << host_bits).to_u32()
+    let filters: Vec<str> = []
+    for f in filters_raw {
+        let t = ascii_lower(f.trim())
+        if t.len() > 0 { filters.push(t) }
+    }
+    FakeIpPool {
+        enabled: true,
+        base: base,
+        size: size,
+        next_offset: 2,
+        ip_to_host: Map.new(),
+        host_to_ip: Map.new(),
+        filters: filters,
+    }
+}
+
+pub fn FakeIpPool.is_filtered(p: FakeIpPool, host: str) -> bool {
+    for f in p.filters {
+        if wildcard_match(host, f) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FakeIpPool.alloc(mut p: FakeIpPool, host: str) -> std.sys.Ipv4Addr {
+    let key = ascii_lower(host)
+    if p.host_to_ip.get_cloned(key) is .Some(existing) {
+        return std.sys.Ipv4Addr.from_bits(existing)
+    }
+    let offset = p.next_offset
+    if offset < 2 || offset + 1 >= p.size {
+        offset = 2
+    }
+    let next = offset + 1
+    p.next_offset = if next + 1 >= p.size { 2 } else { next }
+    let ip_bits = p.base + offset
+    if p.ip_to_host.remove(ip_bits) is .Some(old_host) {
+        let _ = p.host_to_ip.remove(old_host)
+    }
+    p.ip_to_host.insert(ip_bits, key.clone())
+    p.host_to_ip.insert(key, ip_bits)
+    std.sys.Ipv4Addr.from_bits(ip_bits)
+}
+
+pub fn FakeIpPool.lookup(p: FakeIpPool, ip: std.sys.IpAddr) -> Option<str> {
+    if !p.enabled { return .None }
+    match ip {
+        .V4(v4) => p.ip_to_host.get_cloned(v4.bits()),
+        .V6(_) => .None,
+    }
+}
+
 pub struct DnsService {
     pub fd: i32,
     pub servers: Vec<std.sys.SocketAddr>,
@@ -30,6 +119,7 @@ pub struct DnsService {
     pub hosts: Map<str, str>,
     pub cache: Map<str, CachedDns>,
     pub pending: Map<u64, PendingDns>,
+    pub fake_ip: FakeIpPool,
     pub next_id: u64,
     pub enabled: bool,
     pub cache_enabled: bool,
@@ -73,11 +163,16 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
     let splits: Vec<DnsSplit> = []
     for r in cfg.rules {
         let kind = ascii_lower(r.kind.trim().replace("-", "_"))
-        let k: RuleKind = if kind == "domain" { .Domain } else if kind == "domain_suffix" { .DomainSuffix } else if kind == "domain_keyword" { .DomainKeyword } else { fail ConfigError { msg: "unsupported DNS rule: ${r.kind}" } }
+        let k: RuleKind = if kind == "domain" { .Domain } else if kind == "domain_suffix" { .DomainSuffix } else if kind == "domain_keyword" { .DomainKeyword } else if kind == "domain_wildcard" { .DomainWildcard } else { fail ConfigError { msg: "unsupported DNS rule: ${r.kind}" } }
         let .Some(addr) = parse_server(r.server) else { fail ConfigError { msg: "bad DNS rule server: ${r.server}" } }
         splits.push(DnsSplit { kind: k, value: ascii_lower(r.value.trim()), server: addr })
     }
-    let hosts = cfg.hosts.clone()
+    let hosts: Map<str, str> = Map.new()
+    for k in cfg.hosts.keys_view() {
+        let v = (cfg.hosts.get_view(k) ?? "").to_owned()
+        hosts.insert(ascii_lower(k.trim()), v.trim())
+    }
+    let fake_ip = FakeIpPool.build(cfg.fake_ip, cfg.fake_ip_range, cfg.fake_ip_filter)?
     if cfg.port == 0 {
         return DnsService {
             fd: -1,
@@ -86,6 +181,7 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
             hosts: hosts,
             cache: Map.new(),
             pending: Map.new(),
+            fake_ip: fake_ip,
             next_id: 1,
             enabled: false,
             cache_enabled: cfg.cache,
@@ -108,11 +204,16 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
         hosts: hosts,
         cache: Map.new(),
         pending: Map.new(),
+        fake_ip: fake_ip,
         next_id: 1,
         enabled: true,
         cache_enabled: cfg.cache,
         timeout_ms: timeout_ms,
     }
+}
+
+pub fn DnsService.flush_cache(mut d: DnsService) {
+    d.cache.clear()
 }
 
 pub fn DnsService.close(mut d: DnsService) needs { std.sys.Net } {
@@ -136,17 +237,32 @@ pub fn DnsService.choose(d: DnsService, name: str) -> Option<std.sys.SocketAddr>
             .Domain => name == s.value,
             .DomainSuffix => dns_suffix(name, s.value),
             .DomainKeyword => s.value.len() > 0 && name.contains(s.value),
+            .DomainWildcard => wildcard_match(name, s.value),
             _ => false,
         }
         if hit {
-            return .Some(s.server.clone())
+            return .Some(s.server)
         }
     }
     if d.servers.len() > 0 {
-        .Some(d.servers[0].clone())
+        .Some(d.servers[0])
     } else {
         .None
     }
+}
+
+priv fn lookup_host(d: DnsService, name: str) -> Option<str> {
+    if d.hosts.get_view(name) is .Some(text) {
+        return .Some(text.to_owned())
+    }
+    for k in d.hosts.keys_view() {
+        if wildcard_match(name, k) {
+            if d.hosts.get_view(k) is .Some(text) {
+                return .Some(text.to_owned())
+            }
+        }
+    }
+    .None
 }
 
 priv fn send_reply(d: DnsService, from: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
@@ -167,16 +283,31 @@ priv fn register(mut poll: std.sys.Poller, fd: i32, raw_token: u64) -> bool need
     }
 }
 
-/// Answer one client datagram, from cache, hosts, or a fresh upstream query.
+/// Answer one client datagram, from hosts, Fake-IP, cache, or a fresh upstream query.
 pub fn handle_datagram(mut d: DnsService, mut poll: std.sys.Poller, from: std.sys.SocketAddr, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(q) = parse_query(data) else { return }
     let now = now_ms()
-    if q.qtype == 1 {
-        if d.hosts.get_view(q.name) is .Some(text) {
+    if lookup_host(d, q.name) is .Some(text) {
+        if q.qtype == 1 {
             if parse_ip(text) is .Some(.V4(ip)) {
                 send_reply(d, from, build_a(data, ip, 60u32))
                 return
             }
+        } else if q.qtype == 28 {
+            if parse_ip(text) is .Some(.V6(ip)) {
+                send_reply(d, from, build_aaaa(data, ip, 60u32))
+                return
+            }
+        }
+    }
+    if d.fake_ip.enabled && !d.fake_ip.is_filtered(q.name) {
+        if q.qtype == 1 {
+            let ip = d.fake_ip.alloc(q.name)
+            send_reply(d, from, build_a(data, ip, 1u32))
+            return
+        } else if q.qtype == 28 {
+            send_reply(d, from, build_error(data, 0))
+            return
         }
     }
     let key = "${q.name}|${q.qtype}"
@@ -248,7 +379,7 @@ pub fn on_upstream_reply(mut d: DnsService, mut poll: std.sys.Poller, id: u64) n
 }
 
 /// Close upstream queries that never answered.
-pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
     let ids: Vec<u64> = []
     for k in d.pending.keys_view() { ids.push(k) }
     for id in ids {
@@ -269,11 +400,12 @@ test "dns split selection" {
     let s2 = std.sys.SocketAddr.parse("1.1.1.1:53")?
     let d = DnsService {
         fd: -1,
-        servers: [s1.clone()],
-        splits: [DnsSplit { kind: .DomainSuffix, value: "example.com".clone(), server: s2.clone() }],
+        servers: [s1],
+        splits: [DnsSplit { kind: .DomainSuffix, value: "example.com", server: s2 }],
         hosts: Map.new(),
         cache: Map.new(),
         pending: Map.new(),
+        fake_ip: FakeIpPool.disabled(),
         next_id: 1,
         enabled: true,
         cache_enabled: true,
@@ -283,6 +415,21 @@ test "dns split selection" {
     assert a.text() == "1.1.1.1:53"
     let .Some(b) = d.choose("other.test") else { assert false; return }
     assert b.text() == "223.5.5.5:53"
+}
+
+test "fake-ip allocation, reverse lookup and filtering" {
+    let pool = FakeIpPool.build(true, "198.18.0.1/16", ["*.lan", "+.local"])?
+    assert pool.is_filtered("router.lan")
+    assert pool.is_filtered("a.b.local")
+    assert !pool.is_filtered("example.com")
+    let ip1 = pool.alloc("example.com")
+    let ip2 = pool.alloc("example.com")
+    let ip3 = pool.alloc("other.org")
+    assert ip1.text() == "198.18.0.2"
+    assert ip2.text() == "198.18.0.2"
+    assert ip3.text() == "198.18.0.3"
+    assert pool.lookup(.V4(ip1)) is .Some("example.com")
+    assert pool.lookup(.V4(ip3)) is .Some("other.org")
 }
 
 /// Read one UDP DNS request from the listener socket.

@@ -1,0 +1,100 @@
+{
+  "mode": "rule",
+  "log_level": "info",
+  "api": "127.0.0.1:9090",
+  "api_secret": "change-me",
+  "inbounds": [
+    {
+      "name": "mixed",
+      "kind": "mixed",
+      "listen": "127.0.0.1",
+      "port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "name": "ss-hk",
+      "kind": "shadowsocks",
+      "server": "10.0.0.2",
+      "port": 8388,
+      "cipher": "aes-256-gcm",
+      "pass": "change-me"
+    },
+    {
+      "name": "ss-jp",
+      "kind": "shadowsocks",
+      "server": "10.0.0.3",
+      "port": 8388,
+      "cipher": "chacha20-ietf-poly1305",
+      "pass": "change-me"
+    },
+    {
+      "name": "socks-us",
+      "kind": "socks5",
+      "server": "10.0.0.4",
+      "port": 1080
+    },
+    {
+      "name": "vless-sg",
+      "kind": "vless",
+      "server": "10.0.0.5",
+      "port": 443,
+      "uuid": "550e8400-e29b-41d4-a716-446655440000"
+    }
+  ],
+  "proxy_groups": [
+    {
+      "name": "Auto",
+      "kind": "url-test",
+      "proxies": ["ss-hk", "ss-jp", "socks-us", "vless-sg"],
+      "tolerance_ms": 100
+    },
+    {
+      "name": "Fallback",
+      "kind": "fallback",
+      "proxies": ["ss-hk", "ss-jp", "socks-us"]
+    },
+    {
+      "name": "Balance",
+      "kind": "load-balance",
+      "proxies": ["ss-hk", "ss-jp"],
+      "strategy": "consistent-hashing"
+    },
+    {
+      "name": "Proxy",
+      "kind": "select",
+      "proxies": ["Auto", "Fallback", "Balance", "ss-hk", "ss-jp", "socks-us", "vless-sg", "direct"]
+    }
+  ],
+  "geoip": {
+    "cn": "geoip/cn.txt",
+    "private": "geoip/private.txt"
+  },
+  "rules": [
+    { "kind": "domain_wildcard", "value": "*.local", "outbound": "direct" },
+    { "kind": "domain_suffix", "value": "cn", "outbound": "direct" },
+    { "kind": "geoip", "value": "private", "outbound": "direct" },
+    { "kind": "geoip", "value": "cn", "outbound": "direct" },
+    { "kind": "dst_port", "value": "25", "outbound": "reject" },
+    { "kind": "match", "value": "", "outbound": "Proxy" }
+  ],
+  "dns": {
+    "listen": "127.0.0.1",
+    "port": 5354,
+    "servers": ["223.5.5.5:53", "1.1.1.1:53"],
+    "hosts": {
+      "router.lan": "192.168.1.1",
+      "*.home.lan": "192.168.1.2"
+    },
+    "fake_ip": true,
+    "fake_ip_range": "198.18.0.1/16",
+    "fake_ip_filter": ["*.lan", "+.local"],
+    "cache": true
+  },
+  "timeouts": {
+    "connect_ms": 8000,
+    "idle_ms": 300000,
+    "dns_ms": 3000,
+    "buffer_kib": 64
+  }
+}

@@ -7,7 +7,7 @@ namespace vein
     pub user_pass: bool
 }
 
-pub enum GreetingResult { NeedMore, Bad, Ok(Greeting) }
+@derive(Copy) pub enum GreetingResult { NeedMore, Bad, Ok(Greeting) }
 
 pub fn parse_greeting(buf: [u8]) -> GreetingResult {
     if buf.len() < 2 {
@@ -146,7 +146,7 @@ pub fn parse_method(buf: [u8]) -> Option<u8> {
     pub consumed: u64
 }
 
-pub enum ReplyResult { NeedMore, Bad, Ok(ConnectReply) }
+@derive(Copy) pub enum ReplyResult { NeedMore, Bad, Ok(ConnectReply) }
 
 pub fn parse_connect_reply(buf: [u8]) -> ReplyResult {
     if buf.len() < 5 {
@@ -198,6 +198,101 @@ pub fn reply(code: u8) -> Vec<u8> {
     out.push(0)
     out.push(0)
     out
+}
+
+/// SOCKS5 reply carrying a bound address and port (used by UDP ASSOCIATE).
+pub fn reply_with_addr(code: u8, addr: std.sys.SocketAddr) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push(code)
+    out.push(0)
+    match addr.ip() {
+        .V4(v4) => {
+            out.push(1)
+            let o = v4.octets()
+            out.push(o[0])
+            out.push(o[1])
+            out.push(o[2])
+            out.push(o[3])
+        },
+        .V6(v6) => {
+            out.push(4)
+            let o = v6.octets()
+            for i in 0..16 { out.push(o[i]) }
+        },
+    }
+    let p = addr.port()
+    out.push((p >> 8).to_u8())
+    out.push((p & 255).to_u8())
+    out
+}
+
+/// Parsed SOCKS5 UDP relay datagram header (`RSV FRAG ATYP DST.ADDR DST.PORT`).
+pub struct SocksUdpPacket {
+    pub host: str
+    pub port: u16
+    pub ip: Option<std.sys.IpAddr>
+    pub payload_offset: u64
+}
+
+pub fn parse_udp_packet(buf: [u8]) -> Option<SocksUdpPacket> {
+    if buf.len() < 4 {
+        return .None
+    }
+    if buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return .None
+    }
+    let atyp = buf[3]
+    if atyp == 1 {
+        if buf.len() < 10 { return .None }
+        let ip = std.sys.Ipv4Addr.from_octets([buf[4], buf[5], buf[6], buf[7]])
+        let port = ((buf[8].to_u16()) << 8) | buf[9].to_u16()
+        .Some(SocksUdpPacket { host: ip.text(), port: port, ip: .Some(.V4(ip)), payload_offset: 10 })
+    } else if atyp == 4 {
+        if buf.len() < 22 { return .None }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ])
+        let port = ((buf[20].to_u16()) << 8) | buf[21].to_u16()
+        .Some(SocksUdpPacket { host: ip.text(), port: port, ip: .Some(.V6(ip)), payload_offset: 22 })
+    } else if atyp == 3 {
+        if buf.len() < 5 { return .None }
+        let n = buf[4].to_u64()
+        if n == 0 || buf.len() < 5 + n + 2 { return .None }
+        let at = 5 + n
+        let port = ((buf[at].to_u16()) << 8) | buf[at + 1].to_u16()
+        .Some(SocksUdpPacket { host: bytes_text(buf[5..at]), port: port, ip: .None, payload_offset: at + 2 })
+    } else {
+        .None
+    }
+}
+
+pub fn build_udp_packet(src: std.sys.SocketAddr, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24 + payload.len())
+    out.push_bytes([0, 0, 0])
+    match src.ip() {
+        .V4(v4) => {
+            out.push_byte(1)
+            out.push_bytes(v4.octets())
+        },
+        .V6(v6) => {
+            out.push_byte(4)
+            out.push_bytes(v6.octets())
+        },
+    }
+    out.push_u16_be(src.port())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+test "socks5 udp datagram header round-trip" {
+    let src = std.sys.SocketAddr.parse("127.0.0.1:5353")?
+    let pkt = build_udp_packet(src, std.bytes.of_str("ping"))
+    let .Some(parsed) = parse_udp_packet(pkt) else { assert false; return }
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 5353
+    assert bytes_text(pkt[parsed.payload_offset..]) == "ping"
 }
 
 pub fn client_greeting(auth: bool) -> Vec<u8> {

@@ -54,6 +54,12 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000
 }
 
+/// Wall-clock Unix timestamp in seconds (for Shadowsocks 2022 headers).
+pub fn unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
 /// One diagnostic line on stderr.
 pub fn log_line(tag: str, msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("[$tag] $msg")

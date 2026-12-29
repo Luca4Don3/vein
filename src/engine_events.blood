@@ -7,6 +7,7 @@ pub fn flush_up(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net } 
         .Failed => false,
         .Moved(n) => {
             stats.up_bytes += n
+            s.up_bytes += n
             true
         },
         _ => true,
@@ -24,7 +25,7 @@ pub fn flush_client(mut s: Session) -> bool needs { std.sys.Net } {
     }
 }
 
-pub fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     if readable || writable { s.last_ms = now_ms() }
     if dead && !writable { return false }
     if writable {
@@ -34,14 +35,62 @@ pub fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, read
     if readable && !s.client_eof {
         if s.phase is .Closing | .ApiWrite {
             return s.to_client.len() > 0
+        } else if s.phase is .ApiWait {
+            return true
+        } else if s.phase is .ApiWs {
+            let room = handshake_read(s.inbuf.len())
+            if room > 0 {
+                match recv_into(s.client, mut s.inbuf, room) {
+                    .Ended => { return false },
+                    .Failed => { return false },
+                    _ => (),
+                }
+            }
+            loop {
+                match ws_decode_client_frame(mut s.inbuf) {
+                    .NeedMore => break,
+                    .Text | .Pong => continue,
+                    .Ping { payload } => {
+                        ws_encode_pong(payload, mut s.to_client)
+                        if !flush_client(mut s) { return false }
+                        continue
+                    },
+                    .Close | .Invalid => {
+                        ws_encode_close(mut s.to_client)
+                        let _ = flush_client(mut s)
+                        return false
+                    },
+                }
+            }
+            return true
+        } else if s.phase is .UdpAssoc {
+            let drain_buf = std.bytes.Bytes.with_capacity(64)
+            match recv_into(s.client, mut drain_buf, 64) {
+                .Ended | .Failed => return false,
+                _ => return true,
+            }
         } else if s.phase is .Relay {
             if s.to_up.len() < srv.buffer {
-                match recv_into(s.client, mut s.to_up, RELAY_READ) {
-                    .Ended => {
-                        s.client_eof = true
-                    },
-                    .Failed => return false,
-                    _ => (),
+                if s.has_ss {
+                    let plain = std.bytes.Bytes.with_capacity(RELAY_READ)
+                    let ok = true
+                    match recv_into(s.client, mut plain, RELAY_READ) {
+                        .Moved(_) => {
+                            if !s.ss.encrypt(plain.view_of(), mut s.to_up) { ok = false }
+                        },
+                        .Ended => { s.client_eof = true },
+                        .Failed => { ok = false },
+                        _ => (),
+                    }
+                    if !ok { return false }
+                } else {
+                    match recv_into(s.client, mut s.to_up, RELAY_READ) {
+                        .Ended => {
+                            s.client_eof = true
+                        },
+                        .Failed => return false,
+                        _ => (),
+                    }
                 }
             }
             if !flush_up(mut s, mut srv.stats) { return false }
@@ -63,8 +112,11 @@ pub fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, read
                     _ => (),
                 }
             }
-            if header_end(s.inbuf.view_of()) is .Some(_) {
-                return api_respond(mut srv, mut s)
+            if header_end(s.inbuf.view_of()) is .Some(end) {
+                let need_body = content_length(s.inbuf.view_of()[0..end])
+                if s.inbuf.len() >= end + need_body || s.client_eof {
+                    return api_respond(mut srv, mut poll, mut s)
+                }
             }
             if s.inbuf.len() >= HANDSHAKE_MAX { return false }
         } else {
@@ -85,14 +137,18 @@ pub fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, read
     true
 }
 
-pub fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
     if readable || writable { s.last_ms = now_ms() }
     let drain = dead && !writable
     if s.phase is .Connecting {
         let f = std.os.from_raw(s.upstream)
         let ready = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
         let _ = std.os.into_raw(move f)
-        if !ready { return fail_upstream(mut poll, mut s, 503) }
+        if !ready {
+            if s.out is .Some(ob) { srv.pm.record_failure(ob.name, now_ms()) }
+            srv.stats.failed += 1
+            return fail_upstream(mut poll, mut s, 503)
+        }
         return upstream_connected(mut srv, mut poll, mut s)
     }
     if writable && s.to_up.len() > 0 {
@@ -101,14 +157,59 @@ pub fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, re
     if (readable || drain) && !s.upstream_eof {
         if s.phase is .Relay {
             if s.to_client.len() < srv.buffer {
-                match recv_into(s.upstream, mut s.to_client, 16384) {
-                    .Moved(n) => { srv.stats.down_bytes += n },
-                    .Ended => {
-                        s.upstream_eof = true
-                        s.close_after_flush = true
-                    },
-                    .Failed => return false,
-                    _ => (),
+                if s.has_ss {
+                    let before = s.to_client.len()
+                    let ok = true
+                    match recv_into(s.upstream, mut s.ss.raw_in, 16384) {
+                        .Moved(_) => {
+                            if !s.ss.decrypt(mut s.to_client) { ok = false }
+                        },
+                        .Ended => {
+                            if s.ss.raw_in.len() > 0 {
+                                if !s.ss.decrypt(mut s.to_client) { ok = false }
+                            }
+                            s.upstream_eof = true
+                            s.close_after_flush = true
+                        },
+                        .Failed => { ok = false },
+                        _ => (),
+                    }
+                    let got = if s.to_client.len() >= before { s.to_client.len() - before } else { 0 }
+                    srv.stats.down_bytes += got
+                    s.down_bytes += got
+                    if !ok { return false }
+                } else if s.has_vless && !s.vless_rx.head_done {
+                    let before = s.to_client.len()
+                    let raw = std.bytes.Bytes.with_capacity(16384)
+                    let ok = true
+                    match recv_into(s.upstream, mut raw, 16384) {
+                        .Moved(_) => {
+                            if !s.vless_rx.feed(raw.view_of(), mut s.to_client) { ok = false }
+                        },
+                        .Ended => {
+                            s.upstream_eof = true
+                            s.close_after_flush = true
+                        },
+                        .Failed => { ok = false },
+                        _ => (),
+                    }
+                    let got = if s.to_client.len() >= before { s.to_client.len() - before } else { 0 }
+                    srv.stats.down_bytes += got
+                    s.down_bytes += got
+                    if !ok { return false }
+                } else {
+                    match recv_into(s.upstream, mut s.to_client, 16384) {
+                        .Moved(n) => {
+                            srv.stats.down_bytes += n
+                            s.down_bytes += n
+                        },
+                        .Ended => {
+                            s.upstream_eof = true
+                            s.close_after_flush = true
+                        },
+                        .Failed => return false,
+                        _ => (),
+                    }
                 }
             }
         } else {
@@ -125,69 +226,8 @@ pub fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, re
     true
 }
 
-priv fn stats_json(srv: Server) -> str {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"accepted\":")
-    out.push_u64(srv.stats.accepted)
-    out.push_str(",\"active\":")
-    out.push_u64(srv.stats.active)
-    out.push_str(",\"sessions\":")
-    out.push_u64(srv.sessions.len())
-    out.push_str(",\"rejected\":")
-    out.push_u64(srv.stats.rejected)
-    out.push_str(",\"failed\":")
-    out.push_u64(srv.stats.failed)
-    out.push_str(",\"up_bytes\":")
-    out.push_u64(srv.stats.up_bytes)
-    out.push_str(",\"down_bytes\":")
-    out.push_u64(srv.stats.down_bytes)
-    out.push_str(",\"rules\":")
-    out.push_u64(srv.rules.rules.len())
-    out.push_str(",\"outbounds\":{")
-    let first = true
-    for k in srv.stats.by_out.keys_view() {
-        if !first { out.push_byte(',') }
-        out.push_byte('\"')
-        out.push_str(k)
-        out.push_str("\":")
-        out.push_u64(srv.stats.by_out.get_cloned(k) ?? 0)
-        first = false
-    }
-    out.push_str("}}")
-    out.into_str_lossy()
-}
-
-priv fn http_reply(mut s: Session, status: u16, reason: str, body: str) -> bool needs { std.sys.Net } {
-    let out = std.bytes.Bytes.with_capacity(body.len() + 128)
-    out.push_str("HTTP/1.1 ")
-    out.push_u64(status.to_u64())
-    out.push_byte(' ')
-    out.push_str(reason)
-    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
-    out.push_u64(body.len())
-    out.push_str("\r\nConnection: close\r\n\r\n")
-    out.push_str(body)
-    s.to_client.push_bytes(out.view_of())
-    s.phase = .ApiWrite
-    s.close_after_flush = true
-    if !flush_client(mut s) { return false }
-    s.to_client.len() > 0
-}
-
-pub fn api_respond(mut srv: Server, mut s: Session) -> bool needs { std.sys.Net } {
-    let text = bytes_text(s.inbuf.view_of())
-    if text.starts_with("GET /stats ") {
-        let body = stats_json(srv)
-        http_reply(mut s, 200, "OK", body)
-    } else if text.starts_with("GET /health ") {
-        http_reply(mut s, 200, "OK", "{\"status\":\"ok\"}")
-    } else {
-        http_reply(mut s, 404, "Not Found", "{\"error\":\"not found\"}")
-    }
-}
-
 /// Close idle sessions and fail connections that never completed.
-pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
     let now = now_ms()
     let ids: Vec<u64> = []
     for k in srv.sessions.keys_view() { ids.push(k) }
@@ -213,6 +253,8 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
             close_fds(mut poll, s)
             if srv.stats.active > 0 { srv.stats.active -= 1 }
         } else if action == 2 {
+            if s.out is .Some(ob) { srv.pm.record_failure(ob.name, now) }
+            srv.stats.failed += 1
             let keep = fail_session(mut poll, mut s, 504)
             if keep {
                 sync_interest(mut poll, mut s, srv.buffer)

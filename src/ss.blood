@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+pub const SS_MAX_CHUNK: u64 = 0x3fff
+pub const SS2022_MAX_CHUNK: u64 = 0xffff
+pub const SS_TAG_LEN: u64 = 16
+
+@derive(Copy)
+pub enum SsCipher {
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+    Ss2022Aes128Gcm
+    Ss2022Aes256Gcm
+    Ss2022ChaCha20Poly1305
+}
+
+pub fn parse_ss_cipher(name: str) -> Option<SsCipher> {
+    let s = ascii_lower(name.trim())
+    if s == "aes-128-gcm" {
+        .Some(.Aes128Gcm)
+    } else if s == "aes-256-gcm" {
+        .Some(.Aes256Gcm)
+    } else if s == "chacha20-ietf-poly1305" {
+        .Some(.ChaCha20Poly1305)
+    } else if s == "2022-blake3-aes-128-gcm" {
+        .Some(.Ss2022Aes128Gcm)
+    } else if s == "2022-blake3-aes-256-gcm" {
+        .Some(.Ss2022Aes256Gcm)
+    } else if s == "2022-blake3-chacha20-poly1305" {
+        .Some(.Ss2022ChaCha20Poly1305)
+    } else {
+        .None
+    }
+}
+
+pub fn SsCipher.key_len(c: SsCipher) -> u64 {
+    match c {
+        .Aes128Gcm | .Ss2022Aes128Gcm => 16,
+        .Aes256Gcm | .ChaCha20Poly1305 | .Ss2022Aes256Gcm | .Ss2022ChaCha20Poly1305 => 32,
+    }
+}
+
+pub fn SsCipher.is_2022(c: SsCipher) -> bool {
+    c is .Ss2022Aes128Gcm | .Ss2022Aes256Gcm | .Ss2022ChaCha20Poly1305
+}
+
+/// OpenSSL EVP_BytesToKey (MD5) used by Shadowsocks AEAD-1 to derive the master key.
+pub fn ss_evp_bytes_to_key(password: [u8], key_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let prev: Vec<u8> = []
+    while out.len() < key_len {
+        let buf = std.bytes.Bytes.with_capacity(prev.len() + password.len())
+        if prev.len() > 0 {
+            buf.push_bytes(prev)
+        }
+        buf.push_bytes(password)
+        let digest = std.crypto.md5(buf.view_of())
+        prev.clear()
+        for i in 0..16 {
+            prev.push(digest[i])
+            if out.len() < key_len {
+                out.push(digest[i])
+            }
+        }
+    }
+    out
+}
+
+/// HKDF-SHA1 (RFC 5869) for Shadowsocks AEAD-1 subkey derivation (`info = "ss-subkey"`).
+pub fn ss_hkdf_sha1(ikm: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> {
+    let prk = std.crypto.hmac_sha1(salt, ikm)
+    let okm: Vec<u8> = []
+    let prev: Vec<u8> = []
+    let counter: u8 = 1
+    while okm.len() < out_len {
+        let msg = std.bytes.Bytes.with_capacity(prev.len() + info.len() + 1)
+        if prev.len() > 0 {
+            msg.push_bytes(prev)
+        }
+        msg.push_bytes(info)
+        msg.push_byte(counter)
+        let t = std.crypto.hmac_sha1(prk, msg.view_of())
+        prev.clear()
+        for i in 0..20 {
+            prev.push(t[i])
+            if okm.len() < out_len {
+                okm.push(t[i])
+            }
+        }
+        counter += 1
+    }
+    okm
+}
+
+/// Shadowsocks 2022 session subkey: `BLAKE3_derive_key("shadowsocks 2022 session subkey", psk || salt)[0..key_len]`.
+pub fn ss2022_subkey(psk: [u8], salt: [u8], key_len: u64) -> Vec<u8> {
+    let mat = std.bytes.Bytes.with_capacity(psk.len() + salt.len())
+    mat.push_bytes(psk)
+    mat.push_bytes(salt)
+    let derived = std.hash.blake3_derive_key("shadowsocks 2022 session subkey", mat.view_of())
+    let out: Vec<u8> = []
+    for i in 0..key_len {
+        out.push(derived[i])
+    }
+    out
+}
+
+/// Decode a base64-encoded Shadowsocks 2022 PSK of exact length `key_len`.
+pub fn ss2022_decode_psk(b64: str, key_len: u64) -> Option<Vec<u8>> {
+    let raw: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64.trim()), .Standard)?) } catch { std.Malformed { .. } => .None }
+    let .Some(psk) = raw else { return .None }
+    if psk.len() != key_len { .None } else { .Some(psk) }
+}
+
+/// Encode a Shadowsocks target address (`[ATYP][ADDR][PORT]`).
+pub fn ss_encode_addr(host: str, port: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if parse_ip(host) is .Some(ip) {
+        match ip {
+            .V4(v4) => {
+                out.push(1)
+                let o = v4.octets()
+                out.push(o[0])
+                out.push(o[1])
+                out.push(o[2])
+                out.push(o[3])
+            },
+            .V6(v6) => {
+                out.push(4)
+                let o = v6.octets()
+                for i in 0..16 { out.push(o[i]) }
+            },
+        }
+    } else {
+        out.push(3)
+        let n = if host.len() > 255 { 255 } else { host.len() }
+        out.push(n.to_u8())
+        for i in 0..n { out.push(host.byte(i)) }
+    }
+    out.push((port >> 8).to_u8())
+    out.push((port & 255).to_u8())
+    out
+}
+
+priv fn inc_nonce(mut n: [u8; 12]) {
+    for i in 0..12 {
+        let v = n[i].to_u16() + 1
+        n[i] = (v & 255).to_u8()
+        if v <= 255 {
+            break
+        }
+    }
+}
+
+priv fn aead_seal(cipher: SsCipher, key: [u8], nonce: [u8; 12], plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    let aad: [u8; 0] = []
+    match cipher {
+        .Aes128Gcm | .Aes256Gcm | .Ss2022Aes128Gcm | .Ss2022Aes256Gcm => {
+            try {
+                std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)?
+                true
+            } catch {
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false,
+            }
+        },
+        .ChaCha20Poly1305 | .Ss2022ChaCha20Poly1305 => {
+            if key.len() != 32 { return false }
+            let k32 = [0u8; 32]
+            for i in 0..32 { k32[i] = key[i] }
+            try {
+                std.crypto.chacha20_poly1305_seal(k32, nonce, aad, plain, mut out)?
+                true
+            } catch {
+                std.crypto.AeadSealError.InputTooLong => false,
+            }
+        },
+    }
+}
+
+priv fn aead_open(cipher: SsCipher, key: [u8], nonce: [u8; 12], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    let aad: [u8; 0] = []
+    match cipher {
+        .Aes128Gcm | .Aes256Gcm | .Ss2022Aes128Gcm | .Ss2022Aes256Gcm => {
+            try {
+                std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+                true
+            } catch {
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false,
+            }
+        },
+        .ChaCha20Poly1305 | .Ss2022ChaCha20Poly1305 => {
+            if key.len() != 32 { return false }
+            let k32 = [0u8; 32]
+            for i in 0..32 { k32[i] = key[i] }
+            try {
+                std.crypto.chacha20_poly1305_open(k32, nonce, aad, sealed, mut out)?
+                true
+            } catch {
+                std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
+            }
+        },
+    }
+}
+
+/// Per-session bidirectional Shadowsocks AEAD / Shadowsocks 2022 stream state.
+pub struct SsStream {
+    pub cipher: SsCipher
+    pub master_key: Vec<u8>
+    pub enc_subkey: Vec<u8>
+    pub enc_salt: Vec<u8>
+    pub enc_nonce: [u8; 12]
+    pub salt_sent: bool
+    pub addr_sent: bool
+    pub dec_subkey: Vec<u8>
+    pub dec_nonce: [u8; 12]
+    pub salt_recv: bool
+    pub resp_hdr_recv: bool
+    pub dec_payload_len: u64
+    pub raw_in: std.bytes.Bytes
+}
+
+pub fn SsStream.empty() -> SsStream {
+    SsStream {
+        cipher: .Aes128Gcm,
+        master_key: [],
+        enc_subkey: [],
+        enc_salt: [],
+        enc_nonce: [0u8; 12],
+        salt_sent: false,
+        addr_sent: false,
+        dec_subkey: [],
+        dec_nonce: [0u8; 12],
+        salt_recv: false,
+        resp_hdr_recv: false,
+        dec_payload_len: 0,
+        raw_in: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn SsStream.new(cipher: SsCipher, password: str, salt: Vec<u8>) -> Option<SsStream> {
+    let klen = cipher.key_len()
+    let master = if cipher.is_2022() {
+        let .Some(psk) = ss2022_decode_psk(password, klen) else { return .None }
+        psk
+    } else {
+        ss_evp_bytes_to_key(std.bytes.of_str(password), klen)
+    }
+    let subkey = if cipher.is_2022() {
+        ss2022_subkey(master, salt, klen)
+    } else {
+        ss_hkdf_sha1(master, salt, std.bytes.of_str("ss-subkey"), klen)
+    }
+    .Some(SsStream {
+        cipher: cipher,
+        master_key: master,
+        enc_subkey: subkey,
+        enc_salt: salt.clone(),
+        enc_nonce: [0u8; 12],
+        salt_sent: false,
+        addr_sent: false,
+        dec_subkey: [],
+        dec_nonce: [0u8; 12],
+        salt_recv: false,
+        resp_hdr_recv: !cipher.is_2022(),
+        dec_payload_len: 0,
+        raw_in: std.bytes.Bytes.new(),
+    })
+}
+
+pub fn SsStream.create(cipher: SsCipher, password: str) -> Option<SsStream> needs { std.sys.Random } {
+    let klen = cipher.key_len()
+    let salt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(klen)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(s) = salt else { return .None }
+    SsStream.new(cipher, password, s)
+}
+
+/// Send the initial Shadowsocks request header + optional initial payload.
+pub fn SsStream.encrypt_initial(mut ss: SsStream, host: str, port: u16, initial_payload: [u8], unix_secs: u64, mut out: std.bytes.Bytes) -> bool {
+    let addr = ss_encode_addr(host, port)
+    if ss.cipher.is_2022() {
+        // SS2022 TCP client request:
+        // [salt] [AEAD(type=0, ts:u64_be, var_len:u16_be)] [AEAD(addr || pad_len:u16_be || pad || initial_payload)]
+        out.push_bytes(ss.enc_salt)
+        ss.salt_sent = true
+
+        let var_hdr = std.bytes.Bytes.with_capacity(addr.len() + 2 + initial_payload.len())
+        var_hdr.push_bytes(addr)
+        var_hdr.push_u16_be(0u16)
+        let init_take = if initial_payload.len() > SS2022_MAX_CHUNK - addr.len() - 2 {
+            SS2022_MAX_CHUNK - addr.len() - 2
+        } else {
+            initial_payload.len()
+        }
+        if init_take > 0 {
+            var_hdr.push_bytes(initial_payload[0..init_take])
+        }
+
+        let fixed_hdr = std.bytes.Bytes.with_capacity(11)
+        fixed_hdr.push_byte(0u8)
+        fixed_hdr.push_u64_be(unix_secs)
+        fixed_hdr.push_u16_be(var_hdr.len().to_u16())
+
+        if !aead_seal(ss.cipher, ss.enc_subkey, ss.enc_nonce, fixed_hdr.view_of(), mut out) {
+            return false
+        }
+        inc_nonce(mut ss.enc_nonce)
+        if !aead_seal(ss.cipher, ss.enc_subkey, ss.enc_nonce, var_hdr.view_of(), mut out) {
+            return false
+        }
+        inc_nonce(mut ss.enc_nonce)
+        ss.addr_sent = true
+        if init_take < initial_payload.len() {
+            return ss.encrypt(initial_payload[init_take..], mut out)
+        }
+        true
+    } else {
+        let first_plain = std.bytes.Bytes.with_capacity(addr.len() + initial_payload.len())
+        first_plain.push_bytes(addr)
+        if initial_payload.len() > 0 {
+            first_plain.push_bytes(initial_payload)
+        }
+        ss.addr_sent = true
+        ss.encrypt(first_plain.view_of(), mut out)
+    }
+}
+
+/// Encrypt plaintext bytes into Shadowsocks AEAD / 2022 wire chunks appended to `out`.
+pub fn SsStream.encrypt(mut ss: SsStream, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !ss.salt_sent {
+        out.push_bytes(ss.enc_salt)
+        ss.salt_sent = true
+    }
+    let max_chunk = if ss.cipher.is_2022() { SS2022_MAX_CHUNK } else { SS_MAX_CHUNK }
+    let pos: u64 = 0
+    while pos < plain.len() {
+        let rem = plain.len() - pos
+        let take = if rem > max_chunk { max_chunk } else { rem }
+        let len_buf: [u8; 2] = [((take >> 8) & 255).to_u8(), (take & 255).to_u8()]
+        if !aead_seal(ss.cipher, ss.enc_subkey, ss.enc_nonce, len_buf, mut out) {
+            return false
+        }
+        inc_nonce(mut ss.enc_nonce)
+        if !aead_seal(ss.cipher, ss.enc_subkey, ss.enc_nonce, plain[pos..(pos + take)], mut out) {
+            return false
+        }
+        inc_nonce(mut ss.enc_nonce)
+        pos += take
+    }
+    true
+}
+
+/// Decrypt as many complete Shadowsocks AEAD / 2022 chunks as available in `ss.raw_in`, appending plaintext to `out`.
+pub fn SsStream.decrypt(mut ss: SsStream, mut out: std.bytes.Bytes) -> bool {
+    let klen = ss.cipher.key_len()
+    let max_chunk = if ss.cipher.is_2022() { SS2022_MAX_CHUNK } else { SS_MAX_CHUNK }
+    if !ss.salt_recv {
+        if ss.raw_in.len() < klen {
+            return true
+        }
+        let salt = ss.raw_in.view_of()[0..klen]
+        ss.dec_subkey = if ss.cipher.is_2022() {
+            ss2022_subkey(ss.master_key, salt, klen)
+        } else {
+            ss_hkdf_sha1(ss.master_key, salt, std.bytes.of_str("ss-subkey"), klen)
+        }
+        ss.raw_in.consume(klen)
+        ss.salt_recv = true
+    }
+    if !ss.resp_hdr_recv {
+        // SS2022 server response fixed header: [type=1:u8][ts:u64_be][req_salt:klen][init_len:u16_be] + 16B tag
+        let hdr_plain_len = 1 + 8 + klen + 2
+        let hdr_wire_len = hdr_plain_len + SS_TAG_LEN
+        if ss.raw_in.len() < hdr_wire_len {
+            return true
+        }
+        let hdr = std.bytes.Bytes.with_capacity(hdr_plain_len)
+        if !aead_open(ss.cipher, ss.dec_subkey, ss.dec_nonce, ss.raw_in.view_of()[0..hdr_wire_len], mut hdr) {
+            return false
+        }
+        inc_nonce(mut ss.dec_nonce)
+        ss.raw_in.consume(hdr_wire_len)
+        if hdr.byte(0) != 1 {
+            return false
+        }
+        // Verify echoed request salt matches our enc_salt
+        for i in 0..klen {
+            if hdr.byte(9 + i) != ss.enc_salt[i] {
+                return false
+            }
+        }
+        let init_len = ((hdr.byte(9 + klen).to_u64()) << 8) | hdr.byte(10 + klen).to_u64()
+        ss.resp_hdr_recv = true
+        ss.dec_payload_len = init_len
+    }
+    loop {
+        if ss.dec_payload_len == 0 {
+            if ss.raw_in.len() < 2 + SS_TAG_LEN {
+                return true
+            }
+            let len_plain = std.bytes.Bytes.with_capacity(2)
+            if !aead_open(ss.cipher, ss.dec_subkey, ss.dec_nonce, ss.raw_in.view_of()[0..(2 + SS_TAG_LEN)], mut len_plain) {
+                return false
+            }
+            inc_nonce(mut ss.dec_nonce)
+            ss.raw_in.consume(2 + SS_TAG_LEN)
+            let plen = ((len_plain.byte(0).to_u64()) << 8) | len_plain.byte(1).to_u64()
+            if plen == 0 || plen > max_chunk {
+                return false
+            }
+            ss.dec_payload_len = plen
+        }
+        let need = ss.dec_payload_len + SS_TAG_LEN
+        if ss.raw_in.len() < need {
+            return true
+        }
+        if !aead_open(ss.cipher, ss.dec_subkey, ss.dec_nonce, ss.raw_in.view_of()[0..need], mut out) {
+            return false
+        }
+        inc_nonce(mut ss.dec_nonce)
+        ss.raw_in.consume(need)
+        ss.dec_payload_len = 0
+    }
+}
+
+test "shadowsocks EVP_BytesToKey and HKDF-SHA1" {
+    let k16 = ss_evp_bytes_to_key(std.bytes.of_str("password"), 16)
+    assert k16.len() == 16
+    let k32 = ss_evp_bytes_to_key(std.bytes.of_str("password"), 32)
+    assert k32.len() == 32
+    let sub = ss_hkdf_sha1(k32, k32, std.bytes.of_str("ss-subkey"), 32)
+    assert sub.len() == 32
+}
+
+test "shadowsocks AEAD round-trip across all ciphers and partial reads" {
+    let ciphers: Vec<SsCipher> = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
+    for c in ciphers {
+        let salt: Vec<u8> = []
+        for i in 0..c.key_len() { salt.push((i + 1).to_u8()) }
+        let .Some(client) = SsStream.new(c, "s3cret-pass", salt) else { assert false; return }
+        let .Some(server) = SsStream.new(c, "s3cret-pass", salt) else { assert false; return }
+        let wire = std.bytes.Bytes.new()
+        let msg = std.bytes.of_str("hello shadowsocks aead world!")
+        assert client.encrypt(msg, mut wire)
+        assert wire.len() > msg.len() + c.key_len()
+
+        let plain = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        while pos < wire.len() {
+            let end = if pos + 7 < wire.len() { pos + 7 } else { wire.len() }
+            server.raw_in.push_bytes(wire.view_of()[pos..end])
+            assert server.decrypt(mut plain)
+            pos = end
+        }
+        assert plain.into_str_lossy() == "hello shadowsocks aead world!"
+    }
+}
+
+test "shadowsocks 2022 BLAKE3 request and response round-trip" {
+    let ciphers: Vec<SsCipher> = [.Ss2022Aes128Gcm, .Ss2022Aes256Gcm, .Ss2022ChaCha20Poly1305]
+    for c in ciphers {
+        let klen = c.key_len()
+        let raw_psk: Vec<u8> = []
+        let req_salt: Vec<u8> = []
+        let resp_salt: Vec<u8> = []
+        for i in 0..klen {
+            raw_psk.push((i + 10).to_u8())
+            req_salt.push((i + 1).to_u8())
+            resp_salt.push((i + 50).to_u8())
+        }
+        let psk_b64 = std.enc.base64_str(raw_psk, .Standard)
+        let .Some(client) = SsStream.new(c, psk_b64, req_salt) else { assert false; return }
+
+        // Client encrypts initial request header + payload
+        let req_wire = std.bytes.Bytes.new()
+        assert client.encrypt_initial("example.com", 443, std.bytes.of_str("GET /"), 1700000000, mut req_wire)
+        assert req_wire.len() > klen + 11 + SS_TAG_LEN
+
+        // Simulate SS2022 server response: [resp_salt] [AEAD(type=1, ts, req_salt, init_len)] [AEAD(init_payload)]
+        let srv_subkey = ss2022_subkey(raw_psk, resp_salt, klen)
+        let srv_nonce = [0u8; 12]
+        let resp_wire = std.bytes.Bytes.new()
+        resp_wire.push_bytes(resp_salt)
+        let init_reply = std.bytes.of_str("HTTP/1.1 200 OK")
+        let hdr = std.bytes.Bytes.with_capacity(11 + klen)
+        hdr.push_byte(1u8)
+        hdr.push_u64_be(1700000001)
+        hdr.push_bytes(req_salt)
+        hdr.push_u16_be(init_reply.len().to_u16())
+        assert aead_seal(c, srv_subkey, srv_nonce, hdr.view_of(), mut resp_wire)
+        inc_nonce(mut srv_nonce)
+        assert aead_seal(c, srv_subkey, srv_nonce, init_reply, mut resp_wire)
+        inc_nonce(mut srv_nonce)
+
+        // Client decrypts server response in small chunks
+        let got = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        while pos < resp_wire.len() {
+            let end = if pos + 5 < resp_wire.len() { pos + 5 } else { resp_wire.len() }
+            client.raw_in.push_bytes(resp_wire.view_of()[pos..end])
+            assert client.decrypt(mut got)
+            pos = end
+        }
+        assert got.into_str_lossy() == "HTTP/1.1 200 OK"
+    }
+}
+
+test "shadowsocks target address encoding" {
+    let v4 = ss_encode_addr("93.184.216.34", 443)
+    assert v4.len() == 7 && v4[0] == 1 && v4[5] == 1 && v4[6] == 187
+    let dom = ss_encode_addr("example.com", 80)
+    assert dom.len() == 1 + 1 + 11 + 2 && dom[0] == 3 && dom[1] == 11 && dom[13] == 0 && dom[14] == 80
+}
