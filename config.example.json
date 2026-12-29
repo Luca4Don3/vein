@@ -1,6 +1,8 @@
 {
+  "mode": "rule",
   "log_level": "info",
   "api": "127.0.0.1:9090",
+  "api_secret": "",
   "inbounds": [
     {
       "name": "mixed",
@@ -43,6 +45,14 @@
       "pass": ""
     }
   ],
+  "proxy_groups": [
+    {
+      "name": "Select",
+      "kind": "select",
+      "proxies": ["direct", "reject", "corp", "lab"]
+    }
+  ],
+  "rule_providers": {},
   "geoip": {
     "cn": "geoip/cn.txt",
     "local": "geoip/private.txt"
@@ -112,12 +122,16 @@
     "hosts": {
       "router.lan": "93.184.216.34"
     },
-    "cache": true
+    "cache": true,
+    "fake_ip": false,
+    "fake_ip_range": "198.18.0.1/16",
+    "fake_ip_filter": []
   },
   "timeouts": {
     "connect_ms": 8000,
     "idle_ms": 300000,
     "dns_ms": 3000,
-    "buffer_kib": 64
+    "buffer_kib": 64,
+    "probe_interval_ms": 300000
   }
 }

@@ -12,7 +12,9 @@ matches them against ordered routing rules, and forwards each flow to `direct`,
 upstreams is built in, so domain routing works without leaking every lookup to
 the same resolver.
 
-Status: pre-alpha, built and exercised with Blood `0.0.25` on Linux (x86-64 / arm64).
+Status: pre-alpha, built and exercised with Blood `0.0.24` on Linux x86-64
+(the tree also targets later Blood toolchains; the version is pinned by the
+installed toolchain).
 Blood itself is pre-alpha; treat Vein as an engineering prototype, not a
 hardened production proxy. Crypto and TLS in Blood are explicitly unaudited.
 Vein does not terminate TLS and does not use Blood's TLS stack: HTTPS is passed
@@ -26,7 +28,9 @@ through as opaque bytes.
     (headers are rewritten to origin form; `Proxy-*` headers are stripped).
   - SOCKS5: `CONNECT` and `UDP ASSOCIATE` (`CMD=3`, with Fake-IP reverse lookup
     and `NETWORK=udp` rule matching) for IPv4, IPv6 and domain targets; optional
-    RFC 1929 user/pass authentication.
+    RFC 1929 user/pass authentication. UDP is relayed only by `direct` and
+    Shadowsocks AEAD-1; flows routed to an outbound without UDP support are
+    dropped (fail closed), never sent directly.
   - `redirect` / `tproxy`: Linux transparent listeners. `redirect` reads the
     original destination with `SO_ORIGINAL_DST`; `tproxy` creates an
     `IP_TRANSPARENT` listener and reads the original destination with
@@ -174,9 +178,29 @@ they are absent.
 | Field | Meaning |
 |---|---|
 | `name` | Unique name used by rules. `direct` and `reject` are added automatically. |
-| `kind` | `direct`, `reject`, `socks5`, or `http`. |
-| `server` / `port` | Upstream proxy address for `socks5`/`http`. Must be an IP literal. |
-| `username` / `pass` | Optional upstream SOCKS5 or HTTP Basic auth. |
+| `kind` | `direct`, `reject`, `socks5`, `http`, `shadowsocks`/`ss`, or `vless`. |
+| `server` / `port` | Upstream proxy address for `socks5`/`http`/SS/VLESS. IP literals are preferred; DNS is resolved locally. |
+| `username` / `pass` | Optional upstream SOCKS5/HTTP Basic auth, or the Shadowsocks pass/PSK (base64 for SS2022). |
+| `cipher` | Shadowsocks cipher: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, or a `2022-blake3-*` name. |
+| `uuid` | VLESS UUID (v0 TCP request). |
+| `network` / `ws_path` / `ws_host` | `"ws"` enables the RFC 6455 client transport; the other two set the request path and Host header. |
+
+### Proxy groups and routing modes
+
+`mode` is `rule`, `global`, or `direct`. `global` sends everything to
+`global_target` (the `GLOBAL` group if present, otherwise the first group, then
+the first non-direct outbound). `direct` bypasses the rule list.
+
+`proxy_groups` entries have `name`, `kind` (`select`, `fallback`,
+`load-balance`, `url-test`), `proxies` (names of outbounds or other groups),
+optional `strategy` (`round-robin` or `consistent-hashing`) and
+`tolerance_ms`. Groups are resolved recursively (cycle-protected); a
+`select` group starts on its first member and is switchable through
+`PUT /proxies/:name`.
+
+`rule_providers` maps a name to a local file with `behavior` `domain`,
+`ipcidr`, or `classical`. Remote providers and subscription URLs are not
+fetched; place the files on disk and point `path` at them.
 
 ### Rule semantics
 
@@ -197,28 +221,34 @@ documented no-op because resolution-before-routing never happens.
 | `ip_cidr` | Destination IP inside the CIDR. No match when the destination is an unresolved domain. |
 | `src_ip_cidr` | Client peer IP (works for IPv4 and IPv6 peers). |
 | `geoip` | Destination IP in a named table loaded from `geoip`. |
-| `dst_port` | Destination TCP port (also accepts `port`). |
+| `dst_port` | Destination port, also accepts `port`; single port or `lo-hi`. |
+| `domain_wildcard` | Mihomo-style wildcard (`*.`, `+.`, `**`, `?`). |
+| `src_port` | Client source port or `lo-hi` range. |
+| `in_name` / `in_type` | Inbound name or kind (`mixed`, `http`, ...). |
+| `network` | `tcp` or `udp` (TCP rules also apply to the initial handshake). |
+| `rule_set` | Name of a `rule_providers` entry. |
 | `match` | Always matches; normally the last rule. |
 
 `geoip` values name entries in the top-level `geoip` map. Each file is a list
 of CIDRs, one per line; `#` comments and blank lines are ignored. The files are
-loaded at startup, so a reload means restart. The bundled `geoip/cn.txt` is a
+re-read on `SIGHUP` / `PUT /configs`. The bundled `geoip/cn.txt` is a
 placeholder; supply a real list for production-like use.
 
 ### DNS fields
 
 | Field | Meaning |
 |---|---|
-| `listen` / `port` | UDP bind address. `port: 0` disables the resolver. |
-| `servers` | Default upstreams in `ip:port` form; the first is the fallback. |
-| `rules` | Ordered `domain`/`domain_suffix`/`domain_keyword` → `server` mapping. |
-| `hosts` | Static A records (`name` → IPv4 literal). |
-| `cache` | Cache successful upstream answers for 60 seconds. |
+| `listen` / `port` | UDP bind address; a TCP listener is bound on the same address/port. `port: 0` disables the resolver. |
+| `servers` | Default upstreams in `ip:port` form; later entries are used on timeout/failure. |
+| `rules` | Ordered `domain`/`domain_suffix`/`domain_keyword`/`domain_wildcard` → `server` mapping. |
+| `hosts` | Static A/AAAA answers, with wildcard names (e.g. `*.lan`). |
+| `cache` | Cache successful answers using the response's minimum RR TTL (clamped 5s..1h). SERVFAIL/REFUSED, empty NOERROR and TTL 0 are not cached. |
+| `fake_ip` / `fake_ip_range` / `fake_ip_filter` | Mihomo-style Fake-IP pool (default `198.18.0.1/16`); filtered names bypass the pool. |
 
 Queries are rebuilt (transaction id, one question, RD) before forwarding, and
-the response id is restored before it is sent back. Unknown transports outside
-A/AAAA are forwarded unchanged. TCP DNS and DNS-over-TLS/HTTPS are not
-implemented; point system resolvers at the UDP listener only.
+the response id is restored before it is sent back. Other query types are
+forwarded unchanged. UDP and RFC 1035 TCP are implemented; DNS-over-TLS/HTTPS
+is not, so point system resolvers at the UDP/TCP listener.
 
 ## Architecture
 
@@ -306,35 +336,51 @@ sh scripts/smoke.sh              # end-to-end loopback smoke test
 ```
 
 `scripts/smoke.sh` starts a loopback HTTP server and an engine from this
-directory, then checks HTTP, CONNECT, SOCKS5, DNS and stats. It needs `curl`,
-`python3`, `cmp`.
+directory, then checks the REST/WS controller, proxy groups, HTTP/CONNECT/SOCKS5,
+SOCKS5 UDP, DNS (UDP/TCP), Fake-IP, hot reload, VLESS/WS and signals. It needs
+`curl`, `python3` and `cmp`. If your shell exports `NO_PROXY`/`no_proxy` for
+`127.0.0.1`, clear it first; otherwise curl bypasses the proxy and the proxy
+assertions are meaningless:
+
+```sh
+env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
+```
 
 ## Limits and next steps
 
-- No UDP relay except DNS; QUIC through a transparent path falls back to TCP or
-  is blocked by the client. SOCKS5 `UDP ASSOCIATE`, TPROXY UDP and a userspace
-  TUN/TCP stack are future work.
+- SOCKS5 `UDP ASSOCIATE` is implemented, but UDP relay is only available for
+  `direct` and Shadowsocks AEAD-1. Flows routed to `socks5`, `http`, `vless` or
+  SS2022 are dropped (fail closed) instead of being sent directly; TPROXY UDP,
+  upstream SOCKS5 UDP and a userspace TUN/TCP stack are future work.
 - Transparent original-destination decoding is IPv4-only. `redirect` is the
   tested mode; `tproxy` is implemented but needs CAP_NET_ADMIN and an IPv4
   policy-routing setup.
 - Direct outbound dials resolve names with blocking `std.sys.Dns`, so one slow
   lookup can pause the single event loop. Proxied domains avoid this by
   delegating resolution to the upstream.
-- `log_level` is accepted for forward compatibility; current logs are startup
-  and error lines only. `/stats` is the intended live view.
-- No Shadowsocks, VMess/VLESS, Trojan, WireGuard or Hysteria outbounds yet.
-  The outbound interface is intentionally a small enum; adding a protocol means
-  adding a handshake and a stream transformer.
-- Single-threaded; CPU-bound crypto (when protocols are added) will need a
-  worker pool or per-connection tasks.
-- No hot reload; restart to apply config/GEOIP changes.
+- `log_level` controls stderr output; every entry is also kept in a bounded
+  in-memory ring for `/logs` (REST and WS, with `?level=`). `/stats` remains the
+  live counter view.
+- Outbounds: `direct`, `reject`, `socks5`, `http`, Shadowsocks (AEAD/2022 TCP,
+  AEAD-1 UDP) and VLESS v0 TCP. No VMess, Trojan, TUIC, Hysteria or WireGuard
+  outbounds yet; adding one means a handshake plus a stream transformer.
+- Single-threaded; CPU-bound crypto runs on the event loop and will need a
+  worker pool or per-connection tasks at higher throughput.
+- Hot reload via `SIGHUP` or `PUT /configs` rebuilds rules, outbounds, proxy
+  groups and DNS tables while keeping listener sockets bound. A malformed reload
+  leaves the previous configuration running.
 - While Blood is pre-alpha, use this behind a real proxy/tunnel for evaluation,
   not as the only security boundary.
 
 ## Security notes
 
 - Bind management/API listeners to loopback. `mixed`/`http` inbounds are open
-  proxies unless `username` is set; set it on anything reachable.
+  proxies unless `username` is set; set it on anything reachable. If the API is
+  reachable off-host, set `api_secret`; the controller can reload config, switch
+  groups and close connections.
+- SOCKS5 `UDP ASSOCIATE` pins the relay to the TCP client's source address and
+  drops flows whose outbound has no UDP support. Do not expose a UDP relay to an
+  untrusted network without understanding that policy.
 - HTTPS is passed through; Vein does not see or validate certificates. Do not
   describe it as TLS interception.
 - Config can contain proxy credentials. Keep it `chmod 600` and out of Git if

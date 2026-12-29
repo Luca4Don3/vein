@@ -1,7 +1,9 @@
 # Vein (Blood package)
 
-Traffic splitting engine: HTTP/SOCKS5/transparent inbound, direct/SOCKS5/HTTP
-outbound, ordered domain/IP/GEOIP rules, UDP split DNS, stats API.
+Traffic splitting engine: HTTP/SOCKS5/transparent inbound, direct/SOCKS5/HTTP/
+Shadowsocks/VLESS outbound (TCP, plus AEAD-1 UDP), proxy groups, ordered
+domain/IP/GEOIP/rule-provider rules, UDP/TCP split DNS, Fake-IP, and a
+Mihomo-style REST/WebSocket controller.
 
 ## Commands
 
@@ -21,8 +23,12 @@ private free functions.
 ## Layout
 
 - `main.blood` CLI/config load/run.
-- `src/engine*.blood` event loop and protocol state machines.
-- `src/{http,socks5,dns_*,sniff}.blood` wire codecs.
+- `src/engine*.blood` event loop, sessions and protocol state machines.
+- `src/{http,socks5,dns_*,sniff,ws}.blood` wire codecs.
+- `src/{ss,vless,udp_relay,groups,probe}.blood` outbounds, UDP relay, groups, health probes.
+- `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
 - `src/{rules,config,transparent,net_io,route,util}.blood` support.
 - `docs/vpn-split.md` gateway setup; `scripts/vein-nft.sh` helper.
 - Example configs live in `examples/`; `config.example.json` is the full one.
+- If `NO_PROXY` includes `127.0.0.1`, clear it before `scripts/smoke.sh` or curl
+  bypasses the proxy under test.
