@@ -83,7 +83,8 @@ through as opaque bytes.
     `GET /health`, `GET /stats`, `GET /version`, `GET/PATCH/PUT /configs`
     (live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
     `GET /proxies/:name/delay`, `GET /group`, `GET /rules`,
-    `GET /providers/rules`, `GET/DELETE /connections`, `DELETE /connections/:id`,
+    `GET /providers/proxies`, `GET /providers/rules`,
+    `GET/DELETE /connections`, `DELETE /connections/:id`,
     `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
   - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
     `GET /memory`, and `GET /logs` (real-time structured log stream with

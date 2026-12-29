@@ -100,6 +100,8 @@ pub struct Config {
     pub outbounds: Vec<OutboundCfg> = []
     pub proxy_groups: Vec<ProxyGroupCfg> = []
     pub proxy_providers: Map<str, ProxyProviderCfg> = Map.new()
+    /// Provider name -> expanded outbound names; filled during loading.
+    pub proxy_provider_members: Map<str, Vec<str>> = Map.new()
     pub rules: Vec<RuleSource> = []
     pub rule_providers: Map<str, RuleProviderCfg> = Map.new()
     pub geoip: Map<str, str> = Map.new()
@@ -321,6 +323,7 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs } f
         })
     }
     cfg.proxy_groups = groups
+    cfg.proxy_provider_members = provider_names
     cfg
 }
 

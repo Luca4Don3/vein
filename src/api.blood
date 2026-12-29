@@ -428,6 +428,37 @@ priv fn group_list_json(srv: Server) -> str {
     out.into_str_lossy()
 }
 
+priv fn providers_proxies_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"providers\":{")
+    let first = true
+    for pname in srv.cfg.proxy_provider_members.keys_view() {
+        if srv.cfg.proxy_provider_members.get_view(pname) is .Some(members) {
+            if !first { out.push_byte(',') }
+            json_escape(mut out, pname)
+            out.push_str(":{\"name\":")
+            json_escape(mut out, pname)
+            out.push_str(",\"type\":\"Proxy\",\"vehicleType\":\"File\",\"proxies\":[")
+            let pfirst = true
+            for mname in members {
+                if find_outbound(srv.outbounds, mname) is .Some(ob) {
+                    if !pfirst { out.push_byte(',') }
+                    out.push_str("{\"name\":")
+                    json_escape(mut out, ob.name)
+                    out.push_str(",\"type\":")
+                    json_escape(mut out, ob.kind.mihomo_type())
+                    out.push_byte('}')
+                    pfirst = false
+                }
+            }
+            out.push_str("]}")
+            first = false
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
 priv fn providers_rules_json(srv: Server) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"providers\":{")
@@ -727,6 +758,9 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if method == "GET" && path == "/group" {
         return http_reply(mut s, 200, "OK", group_list_json(srv))
+    }
+    if method == "GET" && path == "/providers/proxies" {
+        return http_reply(mut s, 200, "OK", providers_proxies_json(srv))
     }
     if method == "GET" && path == "/providers/rules" {
         return http_reply(mut s, 200, "OK", providers_rules_json(srv))
