@@ -19,6 +19,35 @@ priv fn bind_ephemeral_udp(addr: std.sys.SocketAddr) -> Option<(i32, std.sys.Soc
     .Some((raw, bound))
 }
 
+/// Lazily create the upstream UDP socket with the destination's address family.
+/// A session can see both IPv4 and IPv6 destinations, so the socket is replaced
+/// when the family changes.
+priv fn ensure_udp_upstream(mut poll: std.sys.Poller, mut s: Session, want_v6: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if s.udp_up_fd >= 0 {
+        if getsockname_addr(s.udp_up_fd) is .Some(cur) {
+            let cur_v6 = cur.ip() is .V6(_)
+            if cur_v6 == want_v6 {
+                return true
+            }
+        }
+        unwatch(mut poll, s.udp_up_fd)
+        close_raw(s.udp_up_fd)
+        s.udp_up_fd = -1
+    }
+    let bind_addr = if want_v6 {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 0)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), 0)
+    }
+    let .Some(pair) = bind_ephemeral_udp(bind_addr) else { return false }
+    if !watch(mut poll, pair.0, TOKEN_UDP_UPSTREAM | s.id, std.sys.Interest.of(.Readable)) {
+        close_raw(pair.0)
+        return false
+    }
+    s.udp_up_fd = pair.0
+    true
+}
+
 /// A UDP relay only accepts datagrams from the socket that completed the TCP
 /// association: pin the first source and reject every other peer afterwards.
 priv fn udp_peer_allowed(s: Session, from: std.sys.SocketAddr) -> bool {
@@ -67,33 +96,15 @@ pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool nee
         s.phase = .Closing
         return true
     }
-    let any_ip = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
-    let .Some(u_pair) = bind_ephemeral_udp(std.sys.SocketAddr.v4(any_ip, 0)) else {
-        close_raw(c_pair.0)
-        s.to_client.push_bytes(reply(1))
-        s.close_after_flush = true
-        s.phase = .Closing
-        return true
-    }
     if !watch(mut poll, c_pair.0, TOKEN_UDP_CLIENT | s.id, std.sys.Interest.of(.Readable)) {
         close_raw(c_pair.0)
-        close_raw(u_pair.0)
-        s.to_client.push_bytes(reply(1))
-        s.close_after_flush = true
-        s.phase = .Closing
-        return true
-    }
-    if !watch(mut poll, u_pair.0, TOKEN_UDP_UPSTREAM | s.id, std.sys.Interest.of(.Readable)) {
-        unwatch(mut poll, c_pair.0)
-        close_raw(c_pair.0)
-        close_raw(u_pair.0)
         s.to_client.push_bytes(reply(1))
         s.close_after_flush = true
         s.phase = .Closing
         return true
     }
     s.udp_client_fd = c_pair.0
-    s.udp_up_fd = u_pair.0
+    s.udp_up_fd = -1
     s.phase = .UdpAssoc
     s.established = true
     s.to_client.push_bytes(reply_with_addr(0, c_pair.1))
@@ -101,11 +112,11 @@ pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool nee
 }
 
 /// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, and SS AEAD UDP).
-pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
     let s = sess
-    if s.udp_client_fd < 0 || s.udp_up_fd < 0 {
+    if s.udp_client_fd < 0 {
         srv.sessions.insert(id, s)
         return
     }
@@ -157,13 +168,17 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
                     .Direct => {
                         s.udp_ss_addr = .None
                         if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
-                            let payload = raw[pkt.payload_offset..]
-                            let uf = std.os.from_raw(s.udp_up_fd)
-                            let sent = try { std.sys.Net.send_to(uf, target_addr, payload)? } catch { std.sys.IoError { .. } => 0 }
-                            let _ = std.os.into_raw(move uf)
-                            srv.stats.up_bytes += sent
-                            s.up_bytes += sent
-                            remember_udp_dest(mut s.udp_dests, target_addr)
+                            if !ensure_udp_upstream(mut poll, mut s, target_addr.ip() is .V6(_)) {
+                                udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
+                            } else {
+                                let payload = raw[pkt.payload_offset..]
+                                let uf = std.os.from_raw(s.udp_up_fd)
+                                let sent = try { std.sys.Net.send_to(uf, target_addr, payload)? } catch { std.sys.IoError { .. } => 0 }
+                                let _ = std.os.into_raw(move uf)
+                                srv.stats.up_bytes += sent
+                                s.up_bytes += sent
+                                remember_udp_dest(mut s.udp_dests, target_addr)
+                            }
                         } else {
                             udp_drop(mut srv, mut s, out.name, "cannot resolve destination")
                         }
@@ -172,6 +187,9 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
                         if parse_ss_cipher(out.cipher) is .Some(c) {
                             if !c.is_2022() {
                                 if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
+                                    if !ensure_udp_upstream(mut poll, mut s, ss_addr.ip() is .V6(_)) {
+                                        udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
+                                    } else {
                                     let salt_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(c.key_len())?) } catch { std.os.Errno { .. } => .None }
                                     if salt_opt is .Some(salt) {
                                         let payload = raw[pkt.payload_offset..]
@@ -191,6 +209,7 @@ pub fn on_udp_client(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cloc
                                         }
                                     } else {
                                         udp_drop(mut srv, mut s, out.name, "random salt failed")
+                                    }
                                     }
                                 } else {
                                     udp_drop(mut srv, mut s, out.name, "cannot resolve server")
