@@ -28,12 +28,22 @@ pub struct OutboundCfg {
     pub ws_host: str = ""
 }
 
+/// One local or remote proxy provider (Mihomo `proxy-providers`).
+@derive(std.Json)
+pub struct ProxyProviderCfg {
+    pub kind: str = "file"
+    pub path: str = ""
+    pub url: str = ""
+    pub interval_s: u64 = 3600
+}
+
 /// One Mihomo-style proxy group (`select`, `fallback`, `load-balance`, `url-test`).
 @derive(std.Json)
 pub struct ProxyGroupCfg {
     pub name: str = ""
     pub kind: str = "select"
     pub proxies: Vec<str> = []
+    pub use: Vec<str> = []
     pub strategy: str = "round-robin"
     pub tolerance_ms: u64 = 150
     pub url: str = ""
@@ -89,6 +99,7 @@ pub struct Config {
     pub inbounds: Vec<InboundCfg> = []
     pub outbounds: Vec<OutboundCfg> = []
     pub proxy_groups: Vec<ProxyGroupCfg> = []
+    pub proxy_providers: Map<str, ProxyProviderCfg> = Map.new()
     pub rules: Vec<RuleSource> = []
     pub rule_providers: Map<str, RuleProviderCfg> = Map.new()
     pub geoip: Map<str, str> = Map.new()
@@ -238,6 +249,81 @@ pub fn validate(cfg: Config) -> () fails { ConfigError } {
     }
 }
 
+/// Parse one local provider file: either a full `proxies:` document or a bare
+/// YAML list of proxy entries.
+priv fn parse_provider_yaml(text: str, pname: str) -> Config fails { ConfigError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        fail ConfigError { msg: "proxy provider $pname: empty file" }
+    }
+    let wrapped = if trimmed.contains("proxies:") { text.clone() } else { "proxies:\n$text" }
+    let cfg = try { parse_mihomo_yaml(wrapped)? } catch {
+        ConfigError { msg } => fail ConfigError { msg: "proxy provider $pname: $msg" },
+    }
+    if cfg.outbounds.len() == 0 {
+        fail ConfigError { msg: "proxy provider $pname: no proxies found" }
+    }
+    cfg
+}
+
+/// Load local proxy-provider files and append their proxies to the members of
+/// every group that lists the provider in `use`.
+pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    if cfg.proxy_providers.len() == 0 {
+        return cfg
+    }
+    let provider_names: Map<str, Vec<str>> = Map.new()
+    for pname in cfg.proxy_providers.keys_view() {
+        let p = cfg.proxy_providers.get_cloned(pname) ?? ProxyProviderCfg {}
+        let kind = ascii_lower(p.kind.trim())
+        if kind != "file" {
+            fail ConfigError { msg: "proxy provider $pname: only local file providers are implemented" }
+        }
+        if p.path.trim().len() == 0 {
+            fail ConfigError { msg: "proxy provider $pname: path is required" }
+        }
+        let text = std.sys.Fs.read_text(p.path)?
+        let provider_cfg = parse_provider_yaml(text, pname)?
+        let names: Vec<str> = []
+        for ob in provider_cfg.outbounds {
+            if ob.name.len() == 0 {
+                fail ConfigError { msg: "proxy provider $pname: proxy with empty name" }
+            }
+            names.push(ob.name.clone())
+            cfg.outbounds.push(ob.clone())
+        }
+        provider_names.insert(ascii_lower(pname), names)
+    }
+    let incoming = cfg.proxy_groups.clone()
+    let groups: Vec<ProxyGroupCfg> = []
+    for g in incoming {
+        let members = g.proxies.clone()
+        for u in g.use {
+            let key = ascii_lower(u.trim())
+            let .Some(pnames) = provider_names.get_view(key) else {
+                fail ConfigError { msg: "proxy group ${g.name}: unknown proxy provider $u" }
+            }
+            for n in pnames {
+                if !members.contains(n) {
+                    members.push(n.clone())
+                }
+            }
+        }
+        groups.push(ProxyGroupCfg {
+            name: g.name.clone(),
+            kind: g.kind.clone(),
+            proxies: members,
+            use: [],
+            strategy: g.strategy.clone(),
+            tolerance_ms: g.tolerance_ms,
+            url: g.url.clone(),
+            interval_s: g.interval_s,
+        })
+    }
+    cfg.proxy_groups = groups
+    cfg
+}
+
 /// Read, decode (JSON or Mihomo YAML) and validate a config file.
 pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ConfigError } {
     let text = std.sys.Fs.read_text(path)?
@@ -247,6 +333,7 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoE
     } else {
         try { std.json.decode<Config>(text)? } catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid JSON in $path" } }
     }
+    let cfg = expand_proxy_providers(move cfg)?
     validate(cfg)?
     cfg
 }

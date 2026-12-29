@@ -191,12 +191,18 @@ priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
     }
 }
 
-priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>) -> ProxyGroupCfg {
+priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>, list_use: Vec<str>) -> ProxyGroupCfg {
     let members: Vec<str> = []
     if list_proxies.len() > 0 {
         for p in list_proxies { members.push(normalize_outbound_ref(p)) }
     } else if m.get_cloned("proxies") is .Some(raw_list) {
         for p in parse_flow_list(raw_list) { members.push(normalize_outbound_ref(p)) }
+    }
+    let used: Vec<str> = []
+    if list_use.len() > 0 {
+        for p in list_use { used.push(unquote_yaml(p)) }
+    } else if m.get_cloned("use") is .Some(raw_use) {
+        for p in parse_flow_list(raw_use) { used.push(unquote_yaml(p)) }
     }
     let tol = std.num.parse_u64(unquote_yaml(m.get_cloned("tolerance") ?? m.get_cloned("tolerance_ms") ?? "150")) ?? 150
     let interval_s = std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0
@@ -204,6 +210,7 @@ priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>) -> ProxyGroupCf
         name: unquote_yaml(m.get_cloned("name") ?? ""),
         kind: unquote_yaml(m.get_cloned("type") ?? m.get_cloned("kind") ?? "select"),
         proxies: members,
+        use: used,
         strategy: unquote_yaml(m.get_cloned("strategy") ?? "round-robin"),
         tolerance_ms: tol,
         url: unquote_yaml(m.get_cloned("url") ?? ""),
@@ -255,6 +262,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
     let sub_section = ""
     let cur_item: Map<str, str> = Map.new()
     let cur_item_proxies: Vec<str> = []
+    let cur_item_use: Vec<str> = []
     let cur_item_active = false
     let cur_prov_name = ""
 
@@ -271,10 +279,11 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                 if section == "proxies" {
                     cfg.outbounds.push(proxy_from_map(cur_item))
                 } else if section == "proxy-groups" {
-                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies, cur_item_use))
                 }
                 cur_item = Map.new()
                 cur_item_proxies = []
+                cur_item_use = []
                 cur_item_active = false
             }
             sub_section = ""
@@ -316,7 +325,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
             } else if key == "secret" || key == "api_secret" {
                 cfg.api_secret = unquote_yaml(val)
                 section = ""
-            } else if key == "proxies" || key == "proxy-groups" || key == "rules" || key == "rule-providers" || key == "geoip" || key == "hosts" || key == "dns" {
+            } else if key == "proxies" || key == "proxy-groups" || key == "rules" || key == "rule-providers" || key == "proxy-providers" || key == "geoip" || key == "hosts" || key == "dns" {
                 section = key
             } else {
                 section = ""
@@ -362,15 +371,16 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
         } else if section == "proxy-groups" {
             if trimmed.starts_with("- ") && indent <= 2 {
                 if cur_item_active {
-                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+                    cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies, cur_item_use))
                     cur_item = Map.new()
                     cur_item_proxies = []
+                    cur_item_use = []
                     cur_item_active = false
                 }
                 sub_section = ""
                 let rest = trimmed[2..].trim()
                 if rest.starts_with("{") {
-                    cfg.proxy_groups.push(group_from_map(parse_flow_map(rest), []))
+                    cfg.proxy_groups.push(group_from_map(parse_flow_map(rest), [], []))
                 } else {
                     cur_item_active = true
                     if split_kv(rest) is .Some(kv) {
@@ -378,12 +388,18 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                     }
                 }
             } else if cur_item_active {
-                if trimmed.starts_with("- ") && sub_section == "proxies" {
-                    cur_item_proxies.push(unquote_yaml(trimmed[2..]))
+                if trimmed.starts_with("- ") && (sub_section == "proxies" || sub_section == "use") {
+                    if sub_section == "proxies" {
+                        cur_item_proxies.push(unquote_yaml(trimmed[2..]))
+                    } else {
+                        cur_item_use.push(unquote_yaml(trimmed[2..]))
+                    }
                 } else if split_kv(trimmed) is .Some(kv) {
                     let k = ascii_lower(kv.0)
                     if k == "proxies" && kv.1.len() == 0 {
                         sub_section = "proxies"
+                    } else if k == "use" && kv.1.len() == 0 {
+                        sub_section = "use"
                     } else {
                         sub_section = ""
                         cur_item.insert(k, kv.1.clone())
@@ -394,6 +410,34 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
             if trimmed.starts_with("- ") {
                 if rule_from_csv(trimmed[2..]) is .Some(r) {
                     cfg.rules.push(r)
+                }
+            }
+        } else if section == "proxy-providers" {
+            if indent <= 2 {
+                if split_kv(trimmed) is .Some(kv) {
+                    cur_prov_name = ascii_lower(kv.0)
+                    if kv.1.starts_with("{") {
+                        let m = parse_flow_map(kv.1)
+                        cfg.proxy_providers.insert(cur_prov_name.clone(), ProxyProviderCfg {
+                            kind: unquote_yaml(m.get_cloned("type") ?? "file"),
+                            path: unquote_yaml(m.get_cloned("path") ?? ""),
+                            url: unquote_yaml(m.get_cloned("url") ?? ""),
+                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0,
+                        })
+                        cur_prov_name = ""
+                    } else {
+                        cfg.proxy_providers.insert(cur_prov_name.clone(), ProxyProviderCfg {})
+                    }
+                }
+            } else if cur_prov_name.len() > 0 {
+                if split_kv(trimmed) is .Some(kv) {
+                    let k = ascii_lower(kv.0)
+                    let held = cfg.proxy_providers.remove(cur_prov_name) ?? ProxyProviderCfg {}
+                    if k == "type" { held.kind = unquote_yaml(kv.1) }
+                    if k == "path" { held.path = unquote_yaml(kv.1) }
+                    if k == "url" { held.url = unquote_yaml(kv.1) }
+                    if k == "interval" { held.interval_s = std.num.parse_u64(unquote_yaml(kv.1)) ?? 0 }
+                    cfg.proxy_providers.insert(cur_prov_name.clone(), held)
                 }
             }
         } else if section == "rule-providers" {
@@ -492,7 +536,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
         if section == "proxies" {
             cfg.outbounds.push(proxy_from_map(cur_item))
         } else if section == "proxy-groups" {
-            cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies))
+            cfg.proxy_groups.push(group_from_map(cur_item, cur_item_proxies, cur_item_use))
         }
     }
 
@@ -608,4 +652,32 @@ test "unsupported DNS schemes are preserved for validation" {
     assert normalize_dns_server("tls://1.1.1.1") == "tls://1.1.1.1"
     assert normalize_dns_server("https://dns.example/dns-query") == "https://dns.example/dns-query"
     assert normalize_dns_server("udp://1.1.1.1:53") == "1.1.1.1:53"
+}
+
+test "parse proxy-providers and group use" {
+    let yaml = r#"
+proxies:
+  - { name: direct-a, type: socks5, server: 127.0.0.1, port: 1080 }
+proxy-providers:
+  local:
+    type: file
+    path: ./providers/local.yaml
+    interval: 600
+  inline: { type: file, path: ./providers/inline.yaml }
+proxy-groups:
+  - name: Select
+    type: select
+    use:
+      - local
+  - name: Flow
+    type: select
+    use: [inline]
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.proxy_providers.len() == 2
+    let .Some(p) = cfg.proxy_providers.get_cloned("local") else { assert false; return }
+    assert p.kind == "file" && p.path == "./providers/local.yaml" && p.interval_s == 600
+    assert cfg.proxy_groups.len() == 2
+    assert cfg.proxy_groups[0].use.len() == 1 && cfg.proxy_groups[0].use[0] == "local"
+    assert cfg.proxy_groups[1].use.len() == 1 && cfg.proxy_groups[1].use[0] == "inline"
 }
