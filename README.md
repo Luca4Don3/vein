@@ -379,9 +379,9 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 ## Security notes
 
 - Bind management/API listeners to loopback. `mixed`/`http` inbounds are open
-  proxies unless `username` is set; set it on anything reachable. If the API is
-  reachable off-host, set `api_secret`; the controller can reload config, switch
-  groups and close connections.
+  proxies unless `username` is set; set it on anything reachable. The controller
+  can reload config, switch groups and close connections, so a non-loopback API
+  without `api_secret` is rejected at startup.
 - SOCKS5 `UDP ASSOCIATE` pins the relay to the TCP client's source address and
   drops flows whose outbound has no UDP support. Do not expose a UDP relay to an
   untrusted network without understanding that policy.

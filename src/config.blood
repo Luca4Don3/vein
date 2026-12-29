@@ -220,9 +220,9 @@ pub fn validate(cfg: Config) -> () fails { ConfigError } {
         }
     }
     if cfg.api.len() > 0 {
-        match parse_hostport(cfg.api) {
-            .Some(_) => (),
-            .None => fail ConfigError { msg: "bad api address: ${cfg.api}" },
+        let .Some(addr) = parse_hostport(cfg.api) else { fail ConfigError { msg: "bad api address: ${cfg.api}" } }
+        if !is_loopback_ip(addr.ip()) && cfg.api_secret.len() == 0 {
+            fail ConfigError { msg: "api is not loopback; set api_secret or bind the API to loopback" }
         }
     }
     if cfg.dns.port > 0 {
@@ -325,4 +325,19 @@ test "host:port parsing" {
     assert b.port() == 8080
     assert b.is_v6()
     assert parse_hostport("nonsense") is .None
+}
+
+test "non-loopback api requires a secret" {
+    let base = r#"{"api":"0.0.0.0:9090","inbounds":[{"name":"m","kind":"mixed","listen":"127.0.0.1","port":7890}],"rules":[{"kind":"match","value":"","outbound":"direct"}]}"#
+    let no_secret = std.json.decode<Config>(base) ?? Config {}
+    let rejected = try { validate(no_secret)?; false } catch { ConfigError { .. } => true }
+    assert rejected
+
+    let with_secret_text = r#"{"api":"0.0.0.0:9090","api_secret":"s","inbounds":[{"name":"m","kind":"mixed","listen":"127.0.0.1","port":7890}],"rules":[{"kind":"match","value":"","outbound":"direct"}]}"#
+    let with_secret = std.json.decode<Config>(with_secret_text) ?? Config {}
+    validate(with_secret)?
+
+    let loopback_text = r#"{"api":"127.0.0.1:9090","inbounds":[{"name":"m","kind":"mixed","listen":"127.0.0.1","port":7890}],"rules":[{"kind":"match","value":"","outbound":"direct"}]}"#
+    let loopback = std.json.decode<Config>(loopback_text) ?? Config {}
+    validate(loopback)?
 }

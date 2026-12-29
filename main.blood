@@ -42,13 +42,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         },
     }
     let .Some(tables) = tables_opt else { return 1 }
-    if cfg.api.len() > 0 && cfg.api_secret.len() == 0 {
-        if parse_hostport(cfg.api) is .Some(addr) {
-            if !is_loopback_ip(addr.ip()) {
-                std.sys.Stdio.eprintln("vein: warning: api is not loopback and api_secret is empty")
-            }
-        }
-    }
     let geo = tables.0
     let providers = tables.1
     let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
