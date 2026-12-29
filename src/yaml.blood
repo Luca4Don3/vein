@@ -218,6 +218,22 @@ priv fn group_from_map(m: Map<str, str>, list_proxies: Vec<str>, list_use: Vec<s
     }
 }
 
+priv fn last_top_level_comma(s: str) -> Option<u64> {
+    let depth: u64 = 0
+    let last: Option<u64> = .None
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ',' && depth == 0 {
+            last = .Some(i)
+        }
+    }
+    last
+}
+
 priv fn rule_from_csv(raw: str) -> Option<RuleSource> {
     let s = unquote_yaml(raw)
     let parts = s.split(",")
@@ -230,6 +246,17 @@ priv fn rule_from_csv(raw: str) -> Option<RuleSource> {
             kind: "match",
             value: "",
             outbound: normalize_outbound_ref(parts[1]),
+            no_resolve: false,
+        })
+    }
+    if kind == "and" || kind == "or" || kind == "not" {
+        let first = try { s.find(",")? } catch { std.NotFound { .. } => return .None }
+        let .Some(last) = last_top_level_comma(s) else { return .None }
+        if last <= first { return .None }
+        return .Some(RuleSource {
+            kind: s[0..first].trim(),
+            value: s[(first + 1)..last].trim(),
+            outbound: normalize_outbound_ref(s[(last + 1)..]),
             no_resolve: false,
         })
     }
@@ -680,4 +707,19 @@ proxy-groups:
     assert cfg.proxy_groups.len() == 2
     assert cfg.proxy_groups[0].use.len() == 1 && cfg.proxy_groups[0].use[0] == "local"
     assert cfg.proxy_groups[1].use.len() == 1 && cfg.proxy_groups[1].use[0] == "inline"
+}
+
+test "parse logical rules from YAML" {
+    let yaml = r#"
+rules:
+  - AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),DIRECT
+  - NOT,((DOMAIN-SUFFIX,ads.test)),REJECT
+  - MATCH,PROXY
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.rules.len() == 3
+    assert cfg.rules[0].kind == "AND" && cfg.rules[0].outbound == "direct"
+    assert cfg.rules[0].value == "((DOMAIN-SUFFIX,example.com),(DST-PORT,443))"
+    assert cfg.rules[1].kind == "NOT" && cfg.rules[1].outbound == "reject"
+    assert cfg.rules[2].outbound == "PROXY"
 }

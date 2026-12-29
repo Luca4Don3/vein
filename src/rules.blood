@@ -212,6 +212,9 @@ pub enum RuleKind {
     InType
     Network
     RuleSetRef
+    LogicalAnd
+    LogicalOr
+    LogicalNot
     CatchAll
 }
 
@@ -230,6 +233,9 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .InType => "IN-TYPE",
         .Network => "NETWORK",
         .RuleSetRef => "RULE-SET",
+        .LogicalAnd => "AND",
+        .LogicalOr => "OR",
+        .LogicalNot => "NOT",
         .CatchAll => "MATCH",
     }
 }
@@ -243,6 +249,7 @@ pub struct Rule {
     pub port: u16
     pub port_end: u16
     pub no_resolve: bool
+    pub children: Vec<Rule>
 }
 
 @derive(Copy)
@@ -479,6 +486,36 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .InType => ctx.in_type.len() > 0 && ascii_lower(ctx.in_type) == r.value,
         .Network => ctx.network.len() > 0 && ascii_lower(ctx.network) == r.value,
         .RuleSetRef => provider_hits(rs, r.value, ctx),
+        .LogicalAnd => {
+            let ok = for c in r.children {
+                if !rule_hits(rs, c, ctx) {
+                    break false
+                }
+            } else {
+                true
+            }
+            ok
+        },
+        .LogicalOr => {
+            let ok = for c in r.children {
+                if rule_hits(rs, c, ctx) {
+                    break true
+                }
+            } else {
+                false
+            }
+            ok
+        },
+        .LogicalNot => {
+            let any = for c in r.children {
+                if rule_hits(rs, c, ctx) {
+                    break true
+                }
+            } else {
+                false
+            }
+            !any
+        },
         .CatchAll => true,
     }
 }
@@ -510,7 +547,97 @@ priv fn decide(rs: RuleSet, host: str, dest_ip: Option<std.sys.IpAddr>, src_ip: 
     })
 }
 
-priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, allow_ruleset: bool) -> Rule fails { ConfigError } {
+priv fn strip_outer_parens(text: str) -> Option<str> {
+    let s = text.trim()
+    if s.len() >= 2 && s.byte(0) == '(' && s.byte(s.len() - 1) == ')' {
+        .Some(s[1..(s.len() - 1)].trim().clone())
+    } else {
+        .None
+    }
+}
+
+/// Split on commas that are not nested inside parentheses.
+priv fn split_rule_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ',' && depth == 0 {
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    let tail = text[start..].trim()
+    if tail.len() > 0 {
+        out.push(tail.clone())
+    }
+    out
+}
+
+priv fn logical_kind(norm: str) -> RuleKind {
+    if norm == "and" {
+        .LogicalAnd
+    } else if norm == "or" {
+        .LogicalOr
+    } else {
+        .LogicalNot
+    }
+}
+
+priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, depth: u64) -> Vec<Rule> fails { ConfigError } {
+    if depth > 8 {
+        fail ConfigError { msg: "logical rule nesting is too deep" }
+    }
+    let .Some(inner) = strip_outer_parens(value) else {
+        fail ConfigError { msg: "logical rule needs parenthesized children: $value" }
+    }
+    let parts = split_rule_parts(inner)
+    let out: Vec<Rule> = []
+    for part in parts {
+        let child = strip_outer_parens(part) ?? part.clone()
+        out.push(parse_rule_expr(child, geo, providers, depth + 1)?)
+    }
+    if out.len() == 0 {
+        fail ConfigError { msg: "logical rule has no children: $value" }
+    }
+    out
+}
+
+priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, depth: u64) -> Rule fails { ConfigError } {
+    if depth > 8 {
+        fail ConfigError { msg: "rule expression nesting is too deep" }
+    }
+    let t = text.trim()
+    let inner = strip_outer_parens(t) ?? t.clone()
+    let comma = try { inner.find(",")? } catch {
+        std.NotFound { .. } => fail ConfigError { msg: "bad logical child rule: $text" },
+    }
+    let kind = inner[0..comma].trim().clone()
+    let value = inner[(comma + 1)..].trim().clone()
+    let norm = ascii_lower(kind.trim().replace("-", "_"))
+    if norm == "and" || norm == "or" || norm == "not" {
+        let children = parse_logical_children(value.clone(), geo, providers, depth + 1)?
+        Rule {
+            kind: logical_kind(norm),
+            value: value,
+            outbound: "",
+            cidr: Cidr { v6: false, bits: 0, hi: 0, lo: 0 },
+            port: 0,
+            port_end: 0,
+            no_resolve: false,
+            children: children,
+        }
+    } else {
+        compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, providers, true, depth + 1)?
+    }
+}
+
+priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, allow_ruleset: bool, depth: u64) -> Rule fails { ConfigError } {
     let norm = ascii_lower(src.kind.trim().replace("-", "_"))
     let value = ascii_lower(src.value.trim())
     let r = Rule {
@@ -521,6 +648,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         port: 0,
         port_end: 0,
         no_resolve: src.no_resolve,
+        children: [],
     }
     if norm == "domain" {
         r.kind = .Domain
@@ -568,6 +696,9 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         if !providers.contains(value) {
             fail ConfigError { msg: "RULE-SET provider not loaded: $value" }
         }
+    } else if norm == "and" || norm == "or" || norm == "not" {
+        r.kind = logical_kind(norm)
+        r.children = parse_logical_children(value.clone(), geo, providers, depth)?
     } else if norm == "match" {
         r.kind = .CatchAll
     } else {
@@ -619,7 +750,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
                 outbound: "",
                 no_resolve: parts.len() >= 3 && ascii_lower(parts[2].trim()) == "no-resolve",
             }
-            rules.push(compile_one_rule(src, geo, empty_prov, false)?)
+            rules.push(compile_one_rule(src, geo, empty_prov, false, 0)?)
         }
         RuleProviderData { behavior: "classical", domains: [], ip_set: IpSet.empty(), rules: rules }
     } else {
@@ -631,7 +762,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
 pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
     let rules: Vec<Rule> = []
     for src in sources {
-        rules.push(compile_one_rule(src, geo, providers, true)?)
+        rules.push(compile_one_rule(src, geo, providers, true, 0)?)
     }
     let geo_sets: Map<str, IpSet> = Map.new()
     for tag in geo.keys_view() {
@@ -780,4 +911,22 @@ test "IpSet merges overlapping/adjacent CIDRs and searches in O(log N)" {
     let last_base = ((100u64 << 24) + (1999u64 * 512)).to_u32()
     assert big.contains(.V4(std.sys.Ipv4Addr.from_bits(last_base + 255)))
     assert !big.contains(.V4(std.sys.Ipv4Addr.from_bits(last_base + 256)))
+}
+
+test "logical AND/OR/NOT rules" {
+    let sources: Vec<RuleSource> = [
+        RuleSource { kind: "and", value: "((domain_suffix,example.com),(dst_port,443))", outbound: "direct" },
+        RuleSource { kind: "or", value: "((domain_suffix,a.test),(domain_suffix,b.test))", outbound: "reject-or" },
+        RuleSource { kind: "not", value: "((domain_suffix,ads.test))", outbound: "reject-not" },
+        RuleSource { kind: "match", value: "", outbound: "proxy" },
+    ]
+    let rs = build_rules(sources, move Map.new(), "fallback")?
+    let d1 = decide(rs, "example.com", .None, .None, 443)
+    assert d1.outbound == "direct" && d1.matched.starts_with("AND,")
+    let d2 = decide(rs, "example.com", .None, .None, 80)
+    assert d2.outbound == "reject-not" && d2.matched.starts_with("NOT,")
+    let d3 = decide(rs, "a.test", .None, .None, 443)
+    assert d3.outbound == "reject-or" && d3.matched.starts_with("OR,")
+    let d4 = decide(rs, "ads.test", .None, .None, 443)
+    assert d4.outbound == "proxy" && d4.matched == "MATCH"
 }
