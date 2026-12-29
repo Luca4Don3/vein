@@ -250,7 +250,9 @@ placeholder; supply a real list for production-like use.
 Queries are rebuilt (transaction id, one question, RD) before forwarding, and
 the response id is restored before it is sent back. Other query types are
 forwarded unchanged. UDP and RFC 1035 TCP are implemented; DNS-over-TLS/HTTPS
-is not, so point system resolvers at the UDP/TCP listener.
+is not, so point system resolvers at the UDP/TCP listener. Mihomo YAML entries
+using those schemes are kept and rejected at startup instead of being silently
+dropped.
 
 ## Architecture
 

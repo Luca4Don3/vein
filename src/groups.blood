@@ -336,6 +336,32 @@ priv fn pick_group_member(mut pm: ProxyManager, group_name: str, host: str) -> O
 }
 
 /// Resolve a target (outbound or proxy group) to a concrete `Outbound` plus the resolution chain.
+/// Resolve a target without changing group selection or round-robin state.
+/// Used by control-plane delay probes, which must not perturb routing.
+pub fn ProxyManager.peek(pm: ProxyManager, target: str, outbounds: Vec<Outbound>) -> Outbound {
+    let cur = target.clone()
+    let depth: u64 = 0
+    while depth < 16 {
+        if pm.groups.get_view(cur) is .Some(g) {
+            let next = if g.selected.len() > 0 && g.proxies.contains(g.selected) {
+                g.selected.clone()
+            } else if g.proxies.len() > 0 {
+                g.proxies[0].clone()
+            } else {
+                break
+            }
+            cur = next
+            depth += 1
+        } else {
+            if find_outbound(outbounds, cur) is .Some(ob) {
+                return ob
+            }
+            break
+        }
+    }
+    find_outbound(outbounds, "direct") ?? Outbound { name: "direct", kind: .Direct, server: "", port: 0, user: "", pass: "", cipher: "", uuid: "", network: "tcp", ws_path: "/", ws_host: "" }
+}
+
 pub fn ProxyManager.resolve(mut pm: ProxyManager, target: str, host: str, outbounds: Vec<Outbound>) -> (Outbound, Vec<str>) {
     let chain: Vec<str> = []
     let cur = target.clone()
@@ -430,4 +456,20 @@ test "url-test group scheduling respects interval and url" {
     let held2 = pm.groups.remove("NoUrl")
     let .Some(g2) = held2 else { assert false; return }
     assert !g2.test_due(1000)
+}
+
+test "peek resolves groups without changing their state" {
+    let outs = build_outbounds([])
+    let cfgs: Vec<ProxyGroupCfg> = [
+        ProxyGroupCfg { name: "LB", kind: "load-balance", proxies: ["direct", "reject"], strategy: "round-robin" },
+        ProxyGroupCfg { name: "Sel", kind: "select", proxies: ["direct", "reject"] },
+    ]
+    let pm = build_proxy_manager(cfgs, outs, "rule")?
+    let before = if pm.groups.get_view("LB") is .Some(g) { g.rr_index } else { 0 }
+    assert pm.peek("LB", outs).name == "direct"
+    assert pm.peek("LB", outs).name == "direct"
+    let after = if pm.groups.get_view("LB") is .Some(g) { g.rr_index } else { 0 }
+    assert before == after
+    assert pm.select_proxy("Sel", "reject")
+    assert pm.peek("Sel", outs).name == "reject"
 }

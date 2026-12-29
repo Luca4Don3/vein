@@ -128,7 +128,9 @@ priv fn normalize_dns_server(raw: str) -> str {
         if starts_with_ignore_ascii(s, "udp://") {
             s = s[6..].clone()
         } else {
-            return ""
+            // Preserve DoH/DoT/QUIC entries so config validation fails loudly
+            // instead of silently dropping the resolver.
+            return s
         }
     }
     if parse_hostport(s) is .Some(addr) {
@@ -600,4 +602,10 @@ rules:
     assert cfg.outbounds.len() == 2
     assert cfg.outbounds[0].network == "ws" && cfg.outbounds[0].ws_path == "/ws-block" && cfg.outbounds[0].ws_host == "block.example.com"
     assert cfg.outbounds[1].network == "ws" && cfg.outbounds[1].ws_path == "/ws-flow" && cfg.outbounds[1].ws_host == "flow.example.com"
+}
+
+test "unsupported DNS schemes are preserved for validation" {
+    assert normalize_dns_server("tls://1.1.1.1") == "tls://1.1.1.1"
+    assert normalize_dns_server("https://dns.example/dns-query") == "https://dns.example/dns-query"
+    assert normalize_dns_server("udp://1.1.1.1:53") == "1.1.1.1:53"
 }

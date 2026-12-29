@@ -787,8 +787,7 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
                 if url.len() == 0 {
                     url = g.url.clone()
                 }
-                let resolved = srv.pm.resolve(name, "delay.test", srv.outbounds)
-                .Some(resolved.0)
+                .Some(srv.pm.peek(name, srv.outbounds))
             } else {
                 find_outbound(srv.outbounds, name)
             }
