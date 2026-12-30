@@ -569,7 +569,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         let s = sess
         if s.ws_kind is .Logs {
             if s.to_client.len() > srv.buffer {
-                close_fds(mut poll, s)
+                close_fds(mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
                 continue
             }
@@ -587,7 +587,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
                 sync_interest(mut poll, mut s, srv.buffer)
                 srv.sessions.insert(id, s)
             } else {
-                close_fds(mut poll, s)
+                close_fds(mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
             }
             continue
@@ -609,7 +609,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             continue
         }
         if s.to_client.len() > srv.buffer {
-            close_fds(mut poll, s)
+            close_fds(mut poll, mut s)
             if srv.stats.active > 0 { srv.stats.active -= 1 }
             continue
         }
@@ -620,7 +620,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             sync_interest(mut poll, mut s, srv.buffer)
             srv.sessions.insert(id, s)
         } else {
-            close_fds(mut poll, s)
+            close_fds(mut poll, mut s)
             if srv.stats.active > 0 { srv.stats.active -= 1 }
         }
     }

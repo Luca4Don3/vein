@@ -414,6 +414,11 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 
 ## Security notes
 
+- See [docs/crypto.md](docs/crypto.md) for the threat model and crypto policy.
+  In this build VLESS is **plaintext** (no TLS data plane yet) and triggers a
+  startup warning; Shadowsocks AEAD-1 is legacy and also warned about. Blood TLS
+  is unaudited and has no hybrid post-quantum group, so Vein does not claim PQ
+  or production security.
 - Bind management/API listeners to loopback. `mixed`/`http` inbounds are open
   proxies unless `username` is set; set it on anything reachable. The controller
   can reload config, switch groups and close connections, so a non-loopback API

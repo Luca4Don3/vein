@@ -93,7 +93,7 @@ priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_
         sync_interest(mut poll, mut s, srv.buffer)
         srv.sessions.insert(api_session_id, s)
     } else {
-        close_fds(mut poll, s)
+        close_fds(mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }

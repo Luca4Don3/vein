@@ -396,7 +396,8 @@ pub fn sync_interest(mut poll: std.sys.Poller, mut s: Session, cap: u64) needs {
     }
 }
 
-pub fn close_fds(mut poll: std.sys.Poller, s: Session) needs { std.sys.Poll, std.sys.Net } {
+pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll, std.sys.Net } {
+    if s.has_ss { s.ss.wipe() }
     if s.client_reg { unwatch(mut poll, s.client) }
     close_raw(s.client)
     if s.upstream >= 0 {
@@ -416,7 +417,7 @@ pub fn close_fds(mut poll: std.sys.Poller, s: Session) needs { std.sys.Poll, std
 pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
     let held = srv.sessions.remove(id)
     if held is .Some(s) {
-        close_fds(mut poll, s)
+        close_fds(mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }
@@ -484,7 +485,7 @@ priv fn finish_tcp_dns(mut srv: Server, mut poll: std.sys.Poller, tcp_session_id
         sync_interest(mut poll, mut s, srv.buffer)
         srv.sessions.insert(tcp_session_id, s)
     } else {
-        close_fds(mut poll, s)
+        close_fds(mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }
@@ -608,7 +609,7 @@ priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, read
         sync_interest(mut poll, mut s, srv.buffer)
         srv.sessions.insert(id, s)
     } else {
-        close_fds(mut poll, s)
+        close_fds(mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }

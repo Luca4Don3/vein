@@ -217,6 +217,7 @@ pub struct SsStream {
     pub salt_recv: bool
     pub resp_hdr_recv: bool
     pub dec_payload_len: u64
+    pub created_unix: u64
     pub raw_in: std.bytes.Bytes
 }
 
@@ -234,6 +235,7 @@ pub fn SsStream.empty() -> SsStream {
         salt_recv: false,
         resp_hdr_recv: false,
         dec_payload_len: 0,
+        created_unix: 0,
         raw_in: std.bytes.Bytes.new(),
     }
 }
@@ -264,6 +266,7 @@ pub fn SsStream.new(cipher: SsCipher, password: str, salt: Vec<u8>) -> Option<Ss
         salt_recv: false,
         resp_hdr_recv: !cipher.is_2022(),
         dec_payload_len: 0,
+        created_unix: 0,
         raw_in: std.bytes.Bytes.new(),
     })
 }
@@ -296,6 +299,7 @@ pub fn SsStream.encrypt_initial(mut ss: SsStream, host: str, port: u16, initial_
             var_hdr.push_bytes(initial_payload[0..init_take])
         }
 
+        ss.created_unix = unix_secs
         let fixed_hdr = std.bytes.Bytes.with_capacity(11)
         fixed_hdr.push_byte(0u8)
         fixed_hdr.push_u64_be(unix_secs)
@@ -383,6 +387,12 @@ pub fn SsStream.decrypt(mut ss: SsStream, mut out: std.bytes.Bytes) -> bool {
         if hdr.byte(0) != 1 {
             return false
         }
+        if ss.created_unix > 0 {
+            let ts = std.bytes.load_u64_be(hdr.view_of(), 1)
+            if ts < ss.created_unix || ts > ss.created_unix + 300 {
+                return false
+            }
+        }
         // Verify echoed request salt matches our enc_salt
         for i in 0..klen {
             if hdr.byte(9 + i) != ss.enc_salt[i] {
@@ -421,6 +431,36 @@ pub fn SsStream.decrypt(mut ss: SsStream, mut out: std.bytes.Bytes) -> bool {
         ss.raw_in.consume(need)
         ss.dec_payload_len = 0
     }
+}
+
+/// Volatile-zero key material and buffered ciphertext when a stream ends.
+pub fn SsStream.wipe(mut ss: SsStream) {
+    let mk = ss.master_key.items.slice_mut(0, ss.master_key.len())
+    std.mem.volatile_zero(mut mk)
+    let ek = ss.enc_subkey.items.slice_mut(0, ss.enc_subkey.len())
+    std.mem.volatile_zero(mut ek)
+    let dk = ss.dec_subkey.items.slice_mut(0, ss.dec_subkey.len())
+    std.mem.volatile_zero(mut dk)
+    let salt = ss.enc_salt.items.slice_mut(0, ss.enc_salt.len())
+    std.mem.volatile_zero(mut salt)
+    let raw = ss.raw_in.slice_mut(0, ss.raw_in.len())
+    std.mem.volatile_zero(mut raw)
+    ss.enc_nonce = [0u8; 12]
+    ss.dec_nonce = [0u8; 12]
+    ss.created_unix = 0
+}
+
+test "shadowsocks stream wipes key material" {
+    let salt: Vec<u8> = []
+    for i in 0..32 { salt.push((i + 1).to_u8()) }
+    let .Some(ss) = SsStream.new(.Aes256Gcm, "wipe-pass", salt) else { assert false; return }
+    ss.raw_in.push_bytes([1, 2, 3])
+    ss.wipe()
+    for i in 0..ss.master_key.len() { assert ss.master_key[i] == 0 }
+    for i in 0..ss.enc_subkey.len() { assert ss.enc_subkey[i] == 0 }
+    for i in 0..ss.dec_subkey.len() { assert ss.dec_subkey[i] == 0 }
+    for i in 0..ss.enc_salt.len() { assert ss.enc_salt[i] == 0 }
+    for i in 0..ss.raw_in.len() { assert ss.raw_in.byte(i) == 0 }
 }
 
 test "shadowsocks EVP_BytesToKey and HKDF-SHA1" {

@@ -357,7 +357,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
         let .Some(sess) = held else { continue }
         let s = sess
         if action == 1 {
-            close_fds(mut poll, s)
+            close_fds(mut poll, mut s)
             if srv.stats.active > 0 { srv.stats.active -= 1 }
         } else if action == 2 {
             if s.out is .Some(ob) { srv.pm.record_failure(ob.name, now) }
@@ -367,7 +367,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
                 sync_interest(mut poll, mut s, srv.buffer)
                 srv.sessions.insert(id, s)
             } else {
-                close_fds(mut poll, s)
+                close_fds(mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
             }
         } else {
@@ -376,7 +376,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
                 sync_interest(mut poll, mut s, srv.buffer)
                 srv.sessions.insert(id, s)
             } else {
-                close_fds(mut poll, s)
+                close_fds(mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
             }
         }

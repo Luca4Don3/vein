@@ -8,6 +8,20 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       vein --tui-dump [API_ADDR] [API_SECRET] [TAB]")
 }
 
+priv fn warn_insecure(cfg: Config) needs { std.sys.Stdio } {
+    for ob in cfg.outbounds {
+        let kind = ascii_lower(ob.kind.trim())
+        if kind == "vless" {
+            std.sys.Stdio.eprintln("vein: warning: vless outbound ${ob.name} has no TLS transport; traffic is plaintext")
+        } else if kind == "shadowsocks" || kind == "ss" {
+            let cipher = ascii_lower(ob.cipher.trim())
+            if !cipher.starts_with("2022-") {
+                std.sys.Stdio.eprintln("vein: warning: shadowsocks outbound ${ob.name} uses legacy AEAD-1; prefer 2022-blake3-*")
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -47,6 +61,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         },
     }
     let .Some(tables) = tables_opt else { return 1 }
+    warn_insecure(cfg)
     let geo = tables.0
     let providers = tables.1
     let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
