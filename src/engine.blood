@@ -124,6 +124,7 @@ pub struct Session {
     pub up_bytes: u64,
     pub down_bytes: u64,
     pub start_ms: u64,
+    pub start_iso: str,
     pub connect_start_ms: u64,
     pub connect_deadline: u64,
     pub sniff_deadline: u64,
@@ -207,6 +208,7 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         up_bytes: 0,
         down_bytes: 0,
         start_ms: 0,
+        start_iso: "",
         connect_start_ms: 0,
         connect_deadline: 0,
         sniff_deadline: 0,
@@ -446,6 +448,7 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { 
         let now = now_ms()
         sess.last_ms = now
         sess.start_ms = now
+        sess.start_iso = std.time.format_rfc3339(std.sys.Clock.wall())
         if peer_addr(raw) is .Some(peer) {
             sess.src_ip = .Some(peer.ip())
             sess.src_port = peer.port()

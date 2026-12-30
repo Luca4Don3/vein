@@ -163,6 +163,29 @@ pub fn fetch_url(url: str, ca: str) -> Option<Vec<u8>> needs { std.sys.Net, std.
     }
 }
 
+/// Fetch a text provider, writing a local cache when configured and falling back
+/// to that cache if the network fetch fails.
+pub fn fetch_text_cached(url: str, ca: str, cache_path: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let body = fetch_url(url, ca)
+    if body is .Some(b) {
+        let text = bytes_text(b.view_of())
+        if cache_path.len() > 0 {
+            let _ = try { std.sys.Fs.write(cache_path, b)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return .Some(text)
+    }
+    let cache_ok = if cache_path.len() > 0 {
+        try { std.sys.Fs.exists(cache_path)? } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+    if cache_ok {
+        let cached: Option<str> = try { .Some(std.sys.Fs.read_text(cache_path)?) } catch { _ => .None }
+        return cached
+    }
+    .None
+}
+
 test "parse provider fetch urls" {
     let .Some(a) = parse_fetch_url("https://example.com/prov.yaml") else { assert false; return }
     assert a.0 == "https" && a.1 == "example.com" && a.2 == 443 && a.3 == "/prov.yaml"

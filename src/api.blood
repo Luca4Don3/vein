@@ -332,6 +332,8 @@ priv fn connections_json(srv: Server) -> str {
             out.push_str(",\"download\":")
             out.push_u64(sess.down_bytes)
             out.push_str(",\"start\":")
+            json_escape(mut out, sess.start_iso)
+            out.push_str(",\"start_ms\":")
             out.push_u64(sess.start_ms)
             out.push_str(",\"chains\":[")
             let cfirst = true

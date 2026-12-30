@@ -83,10 +83,11 @@ stack over HTTPS.
     [examples/mihomo.json](examples/mihomo.json)).
   - Loopback HTTP API with optional Bearer `api_secret` (or `?token=`) and CORS:
     `GET /health`, `GET /stats`, `GET /version`, `GET/PATCH/PUT /configs`
-    (live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
+(live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
     `GET /proxies/:name/delay`, `GET /group`, `GET /rules`,
     `GET /providers/proxies`, `GET /providers/rules`,
-    `GET/DELETE /connections`, `DELETE /connections/:id`,
+    `GET/DELETE /connections` (RFC3339 `start` plus numeric `start_ms`),
+    `DELETE /connections/:id`,
     `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
   - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
     `GET /memory`, and `GET /logs` (real-time structured log stream with
@@ -227,13 +228,16 @@ optional `strategy` (`round-robin` or `consistent-hashing`) and
 
 `rule_providers` maps a name to `behavior` `domain`, `ipcidr`, or
 `classical` and either a local file (`type: file`, `path`) or a remote URL
-(`type: http`/`https`, `url`, optional `ca`). Remote providers are fetched
-during config load and hot reload; periodic refresh is not implemented yet.
+(`type: http`/`https`, `url`, optional `ca`). For remote providers an optional
+`path` is a local cache written after a successful fetch and used as a fallback
+when the next fetch fails. Remote providers are fetched during config load and
+hot reload; periodic refresh is not implemented yet.
 
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at
 `GET /providers/proxies`. A group can pull a provider's proxies with
 `use: [provider-name]`; explicit `proxies` and provider members are merged.
+For remote providers `path` is an optional local cache with offline fallback.
 Remote fetches happen during config load and hot reload, so a slow provider can
 delay startup. Periodic refresh, subscription metadata and provider health
 checks are future work.

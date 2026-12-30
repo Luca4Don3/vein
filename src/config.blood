@@ -293,18 +293,10 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs, st
             if p.url.trim().len() == 0 {
                 fail ConfigError { msg: "proxy provider $pname: url is required" }
             }
-            let .Some((scheme, host, port, path)) = parse_fetch_url(p.url) else {
-                fail ConfigError { msg: "proxy provider $pname: bad url ${p.url}" }
+            let .Some(text) = fetch_text_cached(p.url, p.ca, p.path.trim()) else {
+                fail ConfigError { msg: "proxy provider $pname: fetch failed and no cache" }
             }
-            let fetched = if scheme == "https" {
-                https_get(host, port, path, p.ca)
-            } else {
-                http_get(host, port, path)
-            }
-            let .Some(body) = fetched else {
-                fail ConfigError { msg: "proxy provider $pname: fetch failed" }
-            }
-            bytes_text(body.view_of())
+            text
         } else {
             fail ConfigError { msg: "proxy provider $pname: unsupported type ${p.kind}" }
         }
@@ -383,10 +375,10 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleP
             if pcfg.url.trim().len() == 0 {
                 fail ConfigError { msg: "rule provider $pname: url is required" }
             }
-            let .Some(body) = fetch_url(pcfg.url, pcfg.ca) else {
-                fail ConfigError { msg: "rule provider $pname: fetch failed" }
+            let .Some(text) = fetch_text_cached(pcfg.url, pcfg.ca, pcfg.path.trim()) else {
+                fail ConfigError { msg: "rule provider $pname: fetch failed and no cache" }
             }
-            bytes_text(body.view_of())
+            text
         } else {
             fail ConfigError { msg: "rule provider $pname: unsupported type ${pcfg.type}" }
         }
