@@ -207,6 +207,7 @@ pub enum RuleKind {
     IpCidr
     SrcIpCidr
     GeoIp
+    GeoSite
     Port
     SrcPort
     InName
@@ -229,6 +230,7 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .IpCidr => "IP-CIDR",
         .SrcIpCidr => "SRC-IP-CIDR",
         .GeoIp => "GEOIP",
+        .GeoSite => "GEOSITE",
         .Port => "DST-PORT",
         .SrcPort => "SRC-PORT",
         .InName => "IN-NAME",
@@ -408,6 +410,7 @@ pub struct MatchContext {
 pub struct RuleSet {
     pub rules: Vec<Rule>
     pub geo: Map<str, IpSet>
+    pub geosites: Map<str, GeoSiteTable>
     pub providers: Map<str, RuleProviderData>
     pub fallback: str
 }
@@ -488,6 +491,15 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
                 } else {
                     false
                 }
+            } else {
+                false
+            }
+        },
+        .GeoSite => {
+            if ctx.host.len() == 0 {
+                false
+            } else if rs.geosites.get_view(r.value) is .Some(t) {
+                t.hits(ctx.host)
             } else {
                 false
             }
@@ -601,7 +613,7 @@ priv fn logical_kind(norm: str) -> RuleKind {
     }
 }
 
-priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, depth: u64) -> Vec<Rule> fails { ConfigError } {
+priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Vec<Rule> fails { ConfigError } {
     if depth > 8 {
         fail ConfigError { msg: "logical rule nesting is too deep" }
     }
@@ -612,7 +624,7 @@ priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, providers: 
     let out: Vec<Rule> = []
     for part in parts {
         let child = strip_outer_parens(part) ?? part.clone()
-        out.push(parse_rule_expr(child, geo, providers, depth + 1)?)
+        out.push(parse_rule_expr(child, geo, geosites, providers, depth + 1)?)
     }
     if out.len() == 0 {
         fail ConfigError { msg: "logical rule has no children: $value" }
@@ -620,7 +632,7 @@ priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, providers: 
     out
 }
 
-priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, depth: u64) -> Rule fails { ConfigError } {
+priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Rule fails { ConfigError } {
     if depth > 8 {
         fail ConfigError { msg: "rule expression nesting is too deep" }
     }
@@ -633,7 +645,7 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, providers: Map<str,
     let value = inner[(comma + 1)..].trim().clone()
     let norm = ascii_lower(kind.trim().replace("-", "_"))
     if norm == "and" || norm == "or" || norm == "not" {
-        let children = parse_logical_children(value.clone(), geo, providers, depth + 1)?
+        let children = parse_logical_children(value.clone(), geo, geosites, providers, depth + 1)?
         Rule {
             kind: logical_kind(norm),
             value: value,
@@ -646,11 +658,11 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, providers: Map<str,
             matcher: .None,
         }
     } else {
-        compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, providers, true, depth + 1)?
+        compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, geosites, providers, true, depth + 1)?
     }
 }
 
-priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: Map<str, RuleProviderData>, allow_ruleset: bool, depth: u64) -> Rule fails { ConfigError } {
+priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, allow_ruleset: bool, depth: u64) -> Rule fails { ConfigError } {
     let norm = ascii_lower(src.kind.trim().replace("-", "_"))
     let value = ascii_lower(src.value.trim())
     let r = Rule {
@@ -688,6 +700,13 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         if !geo.contains(value) {
             fail ConfigError { msg: "GEOIP table not loaded: $value" }
         }
+    } else if norm == "geosite" {
+        let tag = ascii_lower(value)
+        if !geosites.contains(tag) {
+            fail ConfigError { msg: "GEOSITE table not loaded: $value" }
+        }
+        r.kind = .GeoSite
+        r.value = tag
     } else if norm == "port" || norm == "dst_port" {
         r.kind = .Port
         let .Some(range) = parse_port_range(value) else { fail ConfigError { msg: "bad DST-PORT: $value" } }
@@ -717,7 +736,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, providers: M
         }
     } else if norm == "and" || norm == "or" || norm == "not" {
         r.kind = logical_kind(norm)
-        r.children = parse_logical_children(value.clone(), geo, providers, depth)?
+        r.children = parse_logical_children(value.clone(), geo, geosites, providers, depth)?
     } else if norm == "match" {
         r.kind = .CatchAll
     } else {
@@ -769,7 +788,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
                 outbound: "",
                 no_resolve: parts.len() >= 3 && ascii_lower(parts[2].trim()) == "no-resolve",
             }
-            rules.push(compile_one_rule(src, geo, empty_prov, false, 0)?)
+            rules.push(compile_one_rule(src, geo, Map.new(), empty_prov, false, 0)?)
         }
         RuleProviderData { behavior: "classical", domains: [], ip_set: IpSet.empty(), rules: rules }
     } else {
@@ -778,10 +797,10 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
 }
 
 /// Compile JSON rule sources into the matcher used by the hot path.
-pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
+pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
     let rules: Vec<Rule> = []
     for src in sources {
-        rules.push(compile_one_rule(src, geo, providers, true, 0)?)
+        rules.push(compile_one_rule(src, geo, geosites, providers, true, 0)?)
     }
     let geo_sets: Map<str, IpSet> = Map.new()
     for tag in geo.keys_view() {
@@ -791,12 +810,12 @@ pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, V
             geo_sets.insert(tag.clone(), IpSet.from_cidrs(copy))
         }
     }
-    RuleSet { rules: rules, geo: geo_sets, providers: providers, fallback: fallback.clone() }
+    RuleSet { rules: rules, geo: geo_sets, geosites: geosites, providers: providers, fallback: fallback.clone() }
 }
 
 /// Compile JSON rule sources without external rule providers.
 priv fn build_rules(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, fallback: str) -> RuleSet fails { ConfigError } {
-    build_rules_with_providers(sources, move geo, move Map.new(), fallback)?
+    build_rules_with_providers(sources, move geo, move Map.new(), move Map.new(), fallback)?
 }
 
 test "cidr parsing and membership" {
@@ -811,6 +830,24 @@ test "cidr parsing and membership" {
     assert v6.v6 == true
     assert v6.contains(.V6(std.sys.Ipv6Addr.parse("2001:db8:1::5")?))
     assert !v6.contains(.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?))
+}
+
+test "geosite rules match plain, suffix and full domains" {
+    let table = GeoSiteTable { plain: ["kw"], suffix: ["example.com"], full: ["full.test"], regex: [] }
+    let sites: Map<str, GeoSiteTable> = Map.new()
+    sites.insert("test", table)
+    let sources: Vec<RuleSource> = [
+        RuleSource { kind: "geosite", value: "TEST", outbound: "proxy" },
+        RuleSource { kind: "match", value: "", outbound: "direct" },
+    ]
+    let rs = build_rules_with_providers(sources, move Map.new(), move sites, move Map.new(), "direct")?
+    assert decide(rs, "sub.example.com", .None, .None, 443).matched == "GEOSITE,test"
+    assert decide(rs, "example.com", .None, .None, 443).outbound == "proxy"
+    assert decide(rs, "notexample.com", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "full.test", .None, .None, 443).outbound == "proxy"
+    assert decide(rs, "x.full.test", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "my-kw.net", .None, .None, 443).outbound == "proxy"
+    assert decide(rs, "other.net", .None, .None, 443).outbound == "direct"
 }
 
 test "rules match in order and respect suffix boundaries" {
@@ -880,7 +917,7 @@ test "wildcard, port range, inbound, network and rule-set rules" {
         RuleSource { kind: "rule_set", value: "corp", outbound: "direct" },
         RuleSource { kind: "match", value: "", outbound: "direct" },
     ]
-    let rs = build_rules_with_providers(sources, move Map.new(), move provs, "direct")?
+    let rs = build_rules_with_providers(sources, move Map.new(), move Map.new(), move provs, "direct")?
 
     let d1 = decide_ctx(rs, MatchContext { host: "x.ads.example", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "socks5", network: "tcp" })
     assert d1.outbound == "reject" && d1.matched == "RULE-SET,ads"

@@ -115,6 +115,7 @@ pub struct Config {
     pub rules: Vec<RuleSource> = []
     pub rule_providers: Map<str, RuleProviderCfg> = Map.new()
     pub geoip: Map<str, str> = Map.new()
+    pub geosite: Map<str, str> = Map.new()
     pub dns: DnsCfg = DnsCfg {}
     pub timeouts: TimeoutCfg = TimeoutCfg {}
 }
@@ -371,13 +372,26 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs, std.sys.Net, std.sys
 }
 
 /// Load all configured GEOIP CIDR tables and external rule providers.
-pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleProviderData>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ConfigError, std.sys.IoError, std.Malformed } {
+pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, GeoSiteTable>, Map<str, RuleProviderData>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let geo: Map<str, Vec<Cidr>> = Map.new()
     for tag in cfg.geoip.keys_view() {
         let file = (cfg.geoip.get_view(tag) ?? "").to_owned()
         let text = std.sys.Fs.read_text(file)?
         let nets = parse_cidr_lines(text)?
         geo.insert(tag.clone(), nets)
+    }
+    let geosites: Map<str, GeoSiteTable> = Map.new()
+    for gname in cfg.geosite.keys_view() {
+        let file = (cfg.geosite.get_view(gname) ?? "").to_owned()
+        let bytes = std.sys.Fs.read(file)?
+        let .Some(parsed) = parse_geosite_dat(bytes.view_of()) else {
+            fail ConfigError { msg: "bad geosite file $file" }
+        }
+        for k in parsed.keys_view() {
+            if parsed.get_cloned(k) is .Some(t) {
+                geosites.insert(k.clone(), t)
+            }
+        }
     }
     let providers: Map<str, RuleProviderData> = Map.new()
     for pname in cfg.rule_providers.keys_view() {
@@ -399,7 +413,7 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleP
         let data = parse_rule_provider(pcfg.behavior, text, geo)?
         providers.insert(ascii_lower(pname), data)
     }
-    (geo, providers)
+    (geo, geosites, providers)
 }
 
 /// Initial due time for periodic remote rule-provider refreshes.

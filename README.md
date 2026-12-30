@@ -65,7 +65,8 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
 - **Rules & Rule Providers** (evaluated top to bottom, first match wins)
   - `domain`, `domain_suffix`, `domain_keyword`, `domain_wildcard` (`*.`, `+.`, `**`, `?`), `domain_regex`
   - `AND` / `OR` / `NOT` with nested parenthesized child rules
-  - `ip_cidr` (`ip_cidr6`), `src_ip_cidr`, `geoip` (sorted/merged $O(\log N)$ IPv4 `IpSet` binary search)
+  - `ip_cidr` (`ip_cidr6`), `src_ip_cidr`, `geoip` (sorted/merged $O(\log N)$ IPv4 `IpSet` binary search),
+    `geosite` (v2fly `geosite.dat` categories: plain/suffix/full/regex domains)
   - `dst_port` (`port`) and `src_port` (single port or `lo-hi` range)
   - `in_name`, `in_type`, `network`, `rule_set` (external `domain`, `ipcidr`, `classical` rule-provider files)
   - `match` (catch-all)
@@ -282,6 +283,7 @@ documented no-op because resolution-before-routing never happens.
 | `ip_cidr` | Destination IP inside the CIDR. No match when the destination is an unresolved domain. |
 | `src_ip_cidr` | Client peer IP (works for IPv4 and IPv6 peers). |
 | `geoip` | Destination IP in a named table loaded from `geoip`. |
+| `geosite` | Destination host in a named `geosite.dat` category (plain keyword, Domain suffix, Full, Regex). |
 | `dst_port` | Destination port, also accepts `port`; single port or `lo-hi`. |
 | `domain_wildcard` | Mihomo-style wildcard (`*.`, `+.`, `**`, `?`). |
 | `src_port` | Client source port or `lo-hi` range. |
@@ -294,6 +296,13 @@ documented no-op because resolution-before-routing never happens.
 of CIDRs, one per line; `#` comments and blank lines are ignored. The files are
 re-read on `SIGHUP` / `PUT /configs`. The bundled `geoip/cn.txt` is a
 placeholder; supply a real list for production-like use.
+
+`geosite` values name categories from files in the top-level `geosite` map
+(each file is a v2fly-style `geosite.dat` protobuf containing one or more
+GeoSite entries; all categories in a configured file are loaded). Rule values
+are case-insensitive and matched against the destination host only when the
+client supplied a domain. Domain attributes in geosite entries are currently
+ignored. Files are re-read on `SIGHUP` / `PUT /configs`.
 
 ### DNS fields
 
@@ -333,6 +342,7 @@ src/probe.blood         non-blocking active TCP delay prober
 src/ss.blood            Shadowsocks AEAD & Shadowsocks 2022 (BLAKE3) codec
 src/vless.blood         VLESS v0 TCP request encoder and response stripper
 src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
+src/geosite.blood       v2fly geosite.dat protobuf parsing and domain matching
 src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
 src/tls_http.blood      blocking HTTPS client for control-plane provider fetches

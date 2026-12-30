@@ -358,7 +358,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
             } else if key == "secret" || key == "api_secret" {
                 cfg.api_secret = unquote_yaml(val)
                 section = ""
-            } else if key == "proxies" || key == "proxy-groups" || key == "rules" || key == "rule-providers" || key == "proxy-providers" || key == "geoip" || key == "hosts" || key == "dns" {
+            } else if key == "proxies" || key == "proxy-groups" || key == "rules" || key == "rule-providers" || key == "proxy-providers" || key == "geoip" || key == "geosite" || key == "hosts" || key == "dns" {
                 section = key
             } else {
                 section = ""
@@ -510,6 +510,10 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
         } else if section == "geoip" {
             if split_kv(trimmed) is .Some(kv) {
                 cfg.geoip.insert(ascii_lower(kv.0), unquote_yaml(kv.1))
+            }
+        } else if section == "geosite" {
+            if split_kv(trimmed) is .Some(kv) {
+                cfg.geosite.insert(ascii_lower(kv.0), unquote_yaml(kv.1))
             }
         } else if section == "hosts" {
             if split_kv(trimmed) is .Some(kv) {
@@ -781,6 +785,21 @@ rules:
     assert cfg.rules[0].value == "((DOMAIN-SUFFIX,example.com),(DST-PORT,443))"
     assert cfg.rules[1].kind == "NOT" && cfg.rules[1].outbound == "reject"
     assert cfg.rules[2].outbound == "PROXY"
+}
+
+test "parse geosite map and rule from YAML" {
+    let yaml = r#"
+geosite:
+  test: ./geosite.dat
+rules:
+  - GEOSITE,TEST,REJECT
+  - MATCH,DIRECT
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    let .Some(path) = cfg.geosite.get_cloned("test") else { assert false; return }
+    assert path == "./geosite.dat"
+    assert cfg.rules.len() == 2 && cfg.rules[0].kind == "GEOSITE" && cfg.rules[0].value == "TEST"
+    assert cfg.rules[0].outbound == "reject"
 }
 
 test "parse domain regex rules from YAML" {

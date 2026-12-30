@@ -32,6 +32,7 @@ private free functions.
 - `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
 - `src/tui.blood` terminal-only controller client (`vein --tui`; no GUI).
 - `src/{rules,config,transparent,net_io,route,util}.blood` support.
+- `src/geosite.blood` v2fly geosite.dat protobuf parser and domain matching for GEOSITE rules.
 - `docs/vpn-split.md` gateway setup; `scripts/vein-nft.sh` helper.
 - Example configs live in `examples/`; `config.example.json` is the full one.
 - If `NO_PROXY` includes `127.0.0.1`, clear it before `scripts/smoke.sh` or curl

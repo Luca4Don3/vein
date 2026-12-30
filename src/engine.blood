@@ -253,11 +253,11 @@ priv fn new_stats() -> Stats {
     Stats { accepted: 0, active: 0, rejected: 0, failed: 0, up_bytes: 0, down_bytes: 0, by_out: Map.new() }
 }
 
-pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { ConfigError, std.sys.IoError } {
+pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { ConfigError, std.sys.IoError } {
     let raw_geo = geo.clone()
     let provider_due = rule_provider_schedule(cfg, now_ms())
     let proxy_due = proxy_provider_schedule(cfg, now_ms())
-    let rules = build_rules_with_providers(cfg.rules, move geo, move providers, "direct")?
+    let rules = build_rules_with_providers(cfg.rules, move geo, move geosites, move providers, "direct")?
     let outbounds = build_outbounds(cfg.outbounds)
     let pm = build_proxy_manager(cfg.proxy_groups, outbounds, cfg.mode)?
     let dns = open(cfg.dns, cfg.timeouts.dns_ms)?

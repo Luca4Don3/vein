@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// One parsed GEOSITE category. Domain strings are lower-cased at load time.
+pub struct GeoSiteTable {
+    pub plain: Vec<str>
+    pub suffix: Vec<str>
+    pub full: Vec<str>
+    pub regex: Vec<regex.Matcher>
+}
+
+pub fn GeoSiteTable.empty() -> GeoSiteTable {
+    GeoSiteTable { plain: [], suffix: [], full: [], regex: [] }
+}
+
+priv fn geosite_add(mut t: GeoSiteTable, kind: u64, value: str) {
+    if value.len() == 0 {
+        return
+    }
+    let low = ascii_lower(value)
+    if kind == 0 {
+        t.plain.push(low)
+    } else if kind == 2 {
+        t.suffix.push(low)
+    } else if kind == 3 {
+        t.full.push(low)
+    } else if kind == 1 {
+        let compiled: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(value, regex.CompileOptions {})?) } catch { _ => .None }
+        if compiled is .Some(m) {
+            t.regex.push(m)
+        }
+    }
+}
+
+pub fn GeoSiteTable.hits(t: GeoSiteTable, host: str) -> bool {
+    if host.len() == 0 {
+        return false
+    }
+    let h = ascii_lower(host)
+    for f in t.full {
+        if h == f {
+            return true
+        }
+    }
+    for s in t.suffix {
+        if suffix_match(h, s) {
+            return true
+        }
+    }
+    for p in t.plain {
+        if p.len() > 0 && h.contains(p) {
+            return true
+        }
+    }
+    for m in t.regex {
+        if regex.is_match(m, h) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pb_varint(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let at = start
+    let shift: u64 = 0
+    let value: u64 = 0
+    while at < data.len() && shift < 64 {
+        let b = data[at]
+        value = value | ((b & 0x7f).to_u64() << shift)
+        at += 1
+        if (b & 0x80) == 0 {
+            return .Some((value, at))
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn pb_length(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let .Some((len, body)) = pb_varint(data, at) else { return .None }
+    if len > data.len() || body + len > data.len() {
+        return .None
+    }
+    .Some((len, body))
+}
+
+priv fn pb_skip(data: [u8], at: u64, wire: u64) -> Option<u64> {
+    if wire == 0 {
+        let .Some((_v, next)) = pb_varint(data, at) else { return .None }
+        .Some(next)
+    } else if wire == 1 {
+        if at + 8 > data.len() { .None } else { .Some(at + 8) }
+    } else if wire == 2 {
+        let .Some((len, body)) = pb_length(data, at) else { return .None }
+        .Some(body + len)
+    } else if wire == 5 {
+        if at + 4 > data.len() { .None } else { .Some(at + 4) }
+    } else {
+        .None
+    }
+}
+
+/// Parse one `Domain` message: field 1 type, field 2 value; attributes are ignored.
+priv fn parse_geosite_domain(data: [u8]) -> Option<(u64, str)> {
+    let kind: u64 = 0
+    let value = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            if field == 2 {
+                value = bytes_text(data[body..(body + len)])
+            }
+            at = body + len
+        } else if wire == 0 && field == 1 {
+            let .Some((v, after)) = pb_varint(data, next) else { return .None }
+            kind = v
+            at = after
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    if value.len() == 0 {
+        return .None
+    }
+    .Some((kind, value))
+}
+
+/// Parse one `GeoSite` message: field 1 country code, field 2 repeated Domain.
+priv fn parse_geosite_entry(data: [u8]) -> Option<(str, GeoSiteTable)> {
+    let code = ""
+    let table = GeoSiteTable.empty()
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            if field == 1 {
+                code = bytes_text(data[body..(body + len)])
+            } else if field == 2 {
+                let .Some((kind, value)) = parse_geosite_domain(data[body..(body + len)]) else { return .Some((ascii_lower(code), table)) }
+                geosite_add(mut table, kind, value)
+            }
+            at = body + len
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    if code.len() == 0 {
+        return .None
+    }
+    .Some((ascii_lower(code), table))
+}
+
+/// Parse a v2fly-style `geosite.dat` (GeoSiteList protobuf).
+pub fn parse_geosite_dat(data: [u8]) -> Option<Map<str, GeoSiteTable>> {
+    let out: Map<str, GeoSiteTable> = Map.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            if field == 1 {
+                let .Some(entry) = parse_geosite_entry(data[body..(body + len)]) else { return .None }
+                out.insert(entry.0, entry.1)
+            }
+            at = body + len
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    .Some(out)
+}
+
+test "geosite protobuf parsing and matching" {
+    // GeoSiteList { entry: GeoSite { country_code: "TEST", domain: [
+    //   { type: Plain, value: "kw" }, { type: Domain, value: "example.com" },
+    //   { type: Full, value: "full.test" } ] } }
+    let list = std.bytes.Bytes.new()
+    let site = std.bytes.Bytes.new()
+    site.push_byte(0x0a)
+    site.push_byte(4)
+    site.push_str("TEST")
+    let dom1 = std.bytes.Bytes.new()
+    dom1.push_byte(0x12)
+    dom1.push_byte(2)
+    dom1.push_str("kw")
+    let dom2 = std.bytes.Bytes.new()
+    dom2.push_byte(0x08)
+    dom2.push_byte(2)
+    dom2.push_byte(0x12)
+    dom2.push_byte(11)
+    dom2.push_str("example.com")
+    let dom3 = std.bytes.Bytes.new()
+    dom3.push_byte(0x08)
+    dom3.push_byte(3)
+    dom3.push_byte(0x12)
+    dom3.push_byte(9)
+    dom3.push_str("full.test")
+    for d in [dom1.view_of(), dom2.view_of(), dom3.view_of()] {
+        site.push_byte(0x12)
+        site.push_byte(d.len().to_u8())
+        site.push_bytes(d)
+    }
+    list.push_byte(0x0a)
+    list.push_byte(site.len().to_u8())
+    list.push_bytes(site.view_of())
+    let parsed = parse_geosite_dat(list.view_of())
+    let .Some(sites) = parsed else { assert false; return }
+    let .Some(t) = sites.get_view("test") else { assert false; return }
+    assert t.hits("sub.example.com")
+    assert t.hits("example.com")
+    assert !t.hits("notexample.com")
+    assert t.hits("full.test")
+    assert !t.hits("x.full.test")
+    assert t.hits("my-kw-host.net")
+    assert !t.hits("other.net")
+}
