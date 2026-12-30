@@ -153,6 +153,16 @@ pub fn http_get(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.
     .Some(https_body(buf.view_of()))
 }
 
+/// Fetch an http(s) URL for remote rule providers.
+pub fn fetch_url(url: str, ca: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some((scheme, host, port, path)) = parse_fetch_url(url) else { return .None }
+    if scheme == "https" {
+        https_get(host, port, path, ca)
+    } else {
+        http_get(host, port, path)
+    }
+}
+
 test "parse provider fetch urls" {
     let .Some(a) = parse_fetch_url("https://example.com/prov.yaml") else { assert false; return }
     assert a.0 == "https" && a.1 == "example.com" && a.2 == 443 && a.3 == "/prov.yaml"

@@ -478,6 +478,10 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                         cfg.rule_providers.insert(cur_prov_name.clone(), RuleProviderCfg {
                             behavior: unquote_yaml(m.get_cloned("behavior") ?? "classical"),
                             path: unquote_yaml(m.get_cloned("path") ?? ""),
+                            type: unquote_yaml(m.get_cloned("type") ?? "file"),
+                            url: unquote_yaml(m.get_cloned("url") ?? ""),
+                            ca: unquote_yaml(m.get_cloned("ca") ?? ""),
+                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0,
                         })
                         cur_prov_name = ""
                     } else {
@@ -490,6 +494,10 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                     let held = cfg.rule_providers.remove(cur_prov_name) ?? RuleProviderCfg {}
                     if k == "behavior" { held.behavior = unquote_yaml(kv.1) }
                     if k == "path" { held.path = unquote_yaml(kv.1) }
+                    if k == "type" { held.type = unquote_yaml(kv.1) }
+                    if k == "url" { held.url = unquote_yaml(kv.1) }
+                    if k == "ca" { held.ca = unquote_yaml(kv.1) }
+                    if k == "interval" { held.interval_s = std.num.parse_u64(unquote_yaml(kv.1)) ?? 0 }
                     cfg.rule_providers.insert(cur_prov_name.clone(), held)
                 }
             }
@@ -709,6 +717,26 @@ proxy-groups:
     assert cfg.proxy_groups.len() == 2
     assert cfg.proxy_groups[0].use.len() == 1 && cfg.proxy_groups[0].use[0] == "local"
     assert cfg.proxy_groups[1].use.len() == 1 && cfg.proxy_groups[1].use[0] == "inline"
+}
+
+test "parse remote rule-provider settings" {
+    let yaml = r#"
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    url: http://127.0.0.1:8080/ads.txt
+    ca: ./ca.pem
+    interval: 600
+  inline: { type: https, behavior: classical, url: https://example.com/r.txt, interval: 300 }
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.rule_providers.len() == 2
+    let .Some(p) = cfg.rule_providers.get_cloned("ads") else { assert false; return }
+    assert p.type == "http" && p.behavior == "domain" && p.url == "http://127.0.0.1:8080/ads.txt"
+    assert p.ca == "./ca.pem" && p.interval_s == 600
+    let .Some(q) = cfg.rule_providers.get_cloned("inline") else { assert false; return }
+    assert q.type == "https" && q.behavior == "classical" && q.url == "https://example.com/r.txt"
 }
 
 test "parse logical rules from YAML" {

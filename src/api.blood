@@ -469,7 +469,11 @@ priv fn providers_rules_json(srv: Server) -> str {
             json_escape(mut out, name)
             out.push_str(":{\"name\":")
             json_escape(mut out, name)
-            out.push_str(",\"type\":\"Rule\",\"vehicleType\":\"File\",\"behavior\":")
+            let kind = if srv.cfg.rule_providers.get_view(name) is .Some(cfgp) { ascii_lower(cfgp.type.trim()) } else { "file" }
+            let vehicle = if kind == "http" || kind == "https" { "HTTP" } else { "File" }
+            out.push_str(",\"type\":\"Rule\",\"vehicleType\":")
+            json_escape(mut out, vehicle)
+            out.push_str(",\"behavior\":")
             json_escape(mut out, p.behavior)
             let count = if p.behavior == "domain" {
                 p.domains.len()

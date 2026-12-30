@@ -225,9 +225,10 @@ optional `strategy` (`round-robin` or `consistent-hashing`) and
 `interval` (seconds) schedule end-to-end HTTP probes for every member; without
 `url` they fall back to the global TCP health probes.
 
-`rule_providers` maps a name to a local file with `behavior` `domain`,
-`ipcidr`, or `classical`. Remote providers and subscription URLs are not
-fetched; place the files on disk and point `path` at them.
+`rule_providers` maps a name to `behavior` `domain`, `ipcidr`, or
+`classical` and either a local file (`type: file`, `path`) or a remote URL
+(`type: http`/`https`, `url`, optional `ca`). Remote providers are fetched
+during config load and hot reload; periodic refresh is not implemented yet.
 
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at

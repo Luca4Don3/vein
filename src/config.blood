@@ -57,6 +57,10 @@ pub struct ProxyGroupCfg {
 pub struct RuleProviderCfg {
     pub behavior: str = "classical"
     pub path: str = ""
+    pub type: str = "file"
+    pub url: str = ""
+    pub ca: str = ""
+    pub interval_s: u64 = 3600
 }
 
 /// One DNS split rule.
@@ -360,8 +364,8 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs, std.sys.Net, std.sys
     cfg
 }
 
-/// Load all configured GEOIP CIDR tables and external rule providers from disk.
-pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleProviderData>) needs { std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
+/// Load all configured GEOIP CIDR tables and external rule providers.
+pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleProviderData>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let geo: Map<str, Vec<Cidr>> = Map.new()
     for tag in cfg.geoip.keys_view() {
         let file = (cfg.geoip.get_view(tag) ?? "").to_owned()
@@ -372,7 +376,20 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleP
     let providers: Map<str, RuleProviderData> = Map.new()
     for pname in cfg.rule_providers.keys_view() {
         let pcfg = cfg.rule_providers.get_cloned(pname) ?? RuleProviderCfg {}
-        let text = std.sys.Fs.read_text(pcfg.path)?
+        let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { "file" })
+        let text = if kind == "file" {
+            std.sys.Fs.read_text(pcfg.path)?
+        } else if kind == "http" || kind == "https" {
+            if pcfg.url.trim().len() == 0 {
+                fail ConfigError { msg: "rule provider $pname: url is required" }
+            }
+            let .Some(body) = fetch_url(pcfg.url, pcfg.ca) else {
+                fail ConfigError { msg: "rule provider $pname: fetch failed" }
+            }
+            bytes_text(body.view_of())
+        } else {
+            fail ConfigError { msg: "rule provider $pname: unsupported type ${pcfg.type}" }
+        }
         let data = parse_rule_provider(pcfg.behavior, text, geo)?
         providers.insert(ascii_lower(pname), data)
     }
