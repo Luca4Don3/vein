@@ -86,9 +86,39 @@ pub fn reject_session(mut poll: std.sys.Poller, mut s: Session) -> bool needs { 
 }
 
 /// Connect to the selected dial address, then enter the upstream handshake.
-pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, addr: std.sys.SocketAddr) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, addr: std.sys.SocketAddr) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     s.connect_start_ms = now
+    let use_bridge = if s.out is .Some(ob) {
+        ob.kind is .Trojan || (ob.kind is .Vless && ob.tls)
+    } else {
+        false
+    }
+    if use_bridge && s.out is .Some(ob) {
+        let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
+        let ca = ob.ca.clone()
+        let name = ob.name.clone()
+        let bridge_opt = spawn_tls_bridge(addr, sni, ca)
+        let .Some(bridge_fds) = bridge_opt else {
+            log_line("connect", "TLS bridge spawn failed")
+            srv.pm.record_failure(name, now)
+            srv.stats.failed += 1
+            return fail_session(mut poll, mut s, 502)
+        }
+        let (parent_raw, ctrl_raw) = bridge_fds
+        if !set_nonblocking_raw(parent_raw) {
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            srv.pm.record_failure(name, now)
+            srv.stats.failed += 1
+            return fail_session(mut poll, mut s, 502)
+        }
+        s.upstream = parent_raw
+        s.bridge_ctrl = ctrl_raw
+        s.upstream_reg = false
+        s.connect_deadline = now + srv.cfg.timeouts.connect_ms
+        return upstream_connected(mut srv, mut poll, mut s)
+    }
     let started = try { std.sys.Net.connect_start(addr)? } catch { err => {
         log_line("connect", "$err")
         if s.out is .Some(ob) { srv.pm.record_failure(ob.name, now) }
@@ -184,6 +214,10 @@ pub fn upstream_connected(mut srv: Server, mut poll: std.sys.Poller, mut s: Sess
             s.vless_rx = VlessRx.new()
             finish_success(mut s, mut srv.stats)
         },
+        .Trojan => {
+            s.has_trojan = true
+            finish_success(mut s, mut srv.stats)
+        },
         .Reject => fail_session(mut poll, mut s, 403),
     }
 }
@@ -220,6 +254,24 @@ priv fn enter_relay(mut s: Session, now_unix: u64) needs { std.sys.Random } {
             let _ = vless_encode_request(uuid, s.dest.host, s.dest.port, init_plain.view_of(), mut framed)
             s.to_up.clear()
             let _ = send_up_payload(mut s, framed.view_of())
+        }
+        if !s.is_forward {
+            if s.in_kind is .Http {
+                s.to_client.push_bytes(connect_response(true))
+            } else if s.in_kind is .Socks5 {
+                s.to_client.push_bytes(reply(0))
+            }
+        }
+    } else if s.has_trojan {
+        if s.out is .Some(ob) {
+            let init_plain = std.bytes.Bytes.with_capacity(s.head_out.len() + s.pending.len())
+            if s.is_forward {
+                init_plain.push_bytes(s.head_out.view_of())
+            }
+            init_plain.push_bytes(s.pending.view_of())
+            let req = trojan_request(ob.pass.clone(), s.dest.host.clone(), s.dest.port, init_plain.view_of())
+            s.to_up.clear()
+            let _ = send_up_payload(mut s, req.view_of())
         }
         if !s.is_forward {
             if s.in_kind is .Http {
@@ -278,7 +330,7 @@ test "relay replays staged bytes and releases handshake buffers" {
 }
 
 /// Route a parsed destination (with Fake-IP lookup, mode, rules, and proxy groups) and begin dialing.
-pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     // Reverse-map Fake-IP destinations back to their original domain before rule evaluation
     if s.dest.ip is .Some(ip) {
         if srv.dns.fake_ip.lookup(ip) is .Some(real_host) {
@@ -325,7 +377,7 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
 }
 
 /// Parse as much of the inbound handshake as the buffer allows.
-pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     loop {
         match s.phase {
             .Greeting => {

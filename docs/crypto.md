@@ -27,7 +27,7 @@ runtime/library.
 | Shadowsocks AEAD-1 | EVP_BytesToKey(MD5) + HKDF-SHA1 | legacy compatibility only |
 | Trojan auth | hex(SHA-224(password)) | protocol compatibility; security comes from TLS |
 | VLESS v0 | no encryption | **plaintext unless carried inside TLS** |
-| TLS | Blood TLS 1.3, X25519/P-256 only | early, unaudited, no hybrid PQ |
+| TLS | Blood TLS 1.3 via per-connection bridge child, X25519/P-256 only | early, unaudited, no hybrid PQ |
 | AEAD | AES-GCM / ChaCha20-Poly1305 | standard, nonce discipline matters |
 | Random | `std.sys.Random` | treated as a CSPRNG; failures must fail closed |
 
@@ -86,8 +86,17 @@ compatibility and performance costs and should be measured before enabling.
 
 ## Known gaps
 
-- VLESS is plaintext in this build (no TLS data-plane yet); startup warns.
-- Trojan has only a request codec; no TLS transport yet.
+- VLESS is plaintext unless `tls: true` is configured; plaintext VLESS warns at startup.
+- Trojan is TCP-only and uses the TLS bridge; UDP is not supported.
+- The TLS bridge spawns one child process per outbound TLS connection (Linux
+  `/proc/self/exe`) and exchanges plaintext over a Unix socketpair. This works
+  around Blood 0.0.24's linear TLS types not fitting in `Map<u64, Session>`,
+  but adds process startup cost and a same-user child process; it is not a
+  sandbox. The child exits when its control socket closes.
+- URL health probes are not implemented for Trojan or VLESS-TLS; their probes
+  only perform a plain TCP connect and do not verify TLS or the proxy protocol.
+- TLS certificate pinning / skipping verification are not supported; the bridge
+  verifies certificates via the system trust store or an explicit `ca` PEM.
 - No hybrid post-quantum group, no TLS pinning/REALITY, no mux.
 - No SS server, so no server-side replay cache.
 - Config secret zeroization and core-dump protection are incomplete.

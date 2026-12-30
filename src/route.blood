@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-@derive(Copy) pub enum OutKind { Direct, Reject, Socks5, Http, Shadowsocks, Vless }
+@derive(Copy) pub enum OutKind { Direct, Reject, Socks5, Http, Shadowsocks, Vless, Trojan }
 
 pub fn OutKind.name(k: OutKind) -> str {
     match k {
@@ -11,6 +11,7 @@ pub fn OutKind.name(k: OutKind) -> str {
         .Http => "http",
         .Shadowsocks => "shadowsocks",
         .Vless => "vless",
+        .Trojan => "trojan",
     }
 }
 
@@ -22,6 +23,7 @@ pub fn OutKind.mihomo_type(k: OutKind) -> str {
         .Http => "Http",
         .Shadowsocks => "Shadowsocks",
         .Vless => "Vless",
+        .Trojan => "Trojan",
     }
 }
 
@@ -37,6 +39,9 @@ pub struct Outbound {
     pub network: str
     pub ws_path: str
     pub ws_host: str
+    pub sni: str = ""
+    pub ca: str = ""
+    pub tls: bool = false
 }
 
 /// A normalized proxy destination.
@@ -89,6 +94,7 @@ pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
             "http" => OutKind.Http,
             "shadowsocks" | "ss" => OutKind.Shadowsocks,
             "vless" => OutKind.Vless,
+            "trojan" => OutKind.Trojan,
             _ => OutKind.Reject,
         }
         outs.push(Outbound {
@@ -103,6 +109,9 @@ pub fn build_outbounds(cfgs: Vec<OutboundCfg>) -> Vec<Outbound> {
             network: if ascii_lower(c.network.trim()) == "ws" { "ws" } else { "tcp" },
             ws_path: if c.ws_path.trim().len() == 0 { "/" } else { c.ws_path.trim().clone() },
             ws_host: c.ws_host.trim().clone(),
+            sni: c.sni.trim().clone(),
+            ca: c.ca.trim().clone(),
+            tls: c.tls,
         })
     }
     if !has_name(outs, "direct") {
@@ -128,15 +137,21 @@ test "built-ins are appended and findable" {
         OutboundCfg { name: "proxy", kind: "socks5", server: "127.0.0.1", port: 1080 },
         OutboundCfg { name: "web", kind: "http", server: "127.0.0.1", port: 8080, username: "u", pass: "p" },
         OutboundCfg { name: "ss", kind: "shadowsocks", server: "127.0.0.1", port: 8388, cipher: "aes-256-gcm", pass: "secret" },
+        OutboundCfg { name: "tj", kind: "trojan", server: "127.0.0.1", port: 443, pass: "p", sni: "example.com", ca: "ca.pem" },
+        OutboundCfg { name: "vl", kind: "vless", server: "127.0.0.1", port: 443, uuid: "550e8400-e29b-41d4-a716-446655440000", tls: true },
     ]
     let outs = build_outbounds(cfgs)
-    assert outs.len() == 5
+    assert outs.len() == 7
     let .Some(p) = find_outbound(outs, "proxy") else { assert false; return }
     assert p.kind is .Socks5 && p.port == 1080
     let .Some(w) = find_outbound(outs, "web") else { assert false; return }
     assert w.kind is .Http && w.user == "u"
     let .Some(s) = find_outbound(outs, "ss") else { assert false; return }
     assert s.kind is .Shadowsocks && s.cipher == "aes-256-gcm"
+    let .Some(t) = find_outbound(outs, "tj") else { assert false; return }
+    assert t.kind is .Trojan && t.pass == "p" && t.sni == "example.com" && t.ca == "ca.pem"
+    let .Some(v) = find_outbound(outs, "vl") else { assert false; return }
+    assert v.kind is .Vless && v.tls
     assert find_outbound(outs, "direct") is .Some(_)
     assert find_outbound(outs, "reject") is .Some(_)
     assert find_outbound(outs, "missing") is .None

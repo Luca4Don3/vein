@@ -26,6 +26,9 @@ pub struct OutboundCfg {
     pub network: str = "tcp"
     pub ws_path: str = "/"
     pub ws_host: str = ""
+    pub sni: str = ""
+    pub ca: str = ""
+    pub tls: bool = false
 }
 
 /// One local or remote proxy provider (Mihomo `proxy-providers`).
@@ -191,12 +194,22 @@ pub fn validate(cfg: Config) -> () fails { ConfigError } {
             if parse_vless_uuid(ob.uuid) is .None {
                 fail ConfigError { msg: "outbound ${ob.name} (vless) needs a valid uuid" }
             }
+        } else if kind == "trojan" {
+            if ob.server.len() == 0 || ob.port == 0 {
+                fail ConfigError { msg: "outbound ${ob.name} needs server and port" }
+            }
+            if ob.pass.len() == 0 {
+                fail ConfigError { msg: "outbound ${ob.name} (trojan) needs pass" }
+            }
         } else if kind != "direct" && kind != "reject" {
             fail ConfigError { msg: "outbound ${ob.name}: unsupported kind ${ob.kind}" }
         }
         let net = ascii_lower(ob.network.trim())
         if net.len() > 0 && net != "tcp" && net != "ws" {
             fail ConfigError { msg: "outbound ${ob.name}: unsupported network ${ob.network}" }
+        }
+        if kind == "trojan" && net == "ws" {
+            fail ConfigError { msg: "outbound ${ob.name}: trojan over websocket is not supported" }
         }
     }
     if !names.contains("direct") { names.insert("direct") }
@@ -455,6 +468,22 @@ test "full config decodes and validates" {
     let addr = inbound_addr(cfg.inbounds[0])?
     assert addr.port() == 7890
     assert addr.is_v4()
+}
+
+test "trojan and vless tls outbounds validate" {
+    let text = r#"{
+      "inbounds": [ { "name": "m", "kind": "mixed", "listen": "127.0.0.1", "port": 7890 } ],
+      "outbounds": [
+        { "name": "tj", "kind": "trojan", "server": "127.0.0.1", "port": 443, "pass": "s", "sni": "example.com", "ca": "ca.pem" },
+        { "name": "vl", "kind": "vless", "server": "127.0.0.1", "port": 443, "uuid": "550e8400-e29b-41d4-a716-446655440000", "tls": true, "sni": "example.com" }
+      ],
+      "rules": [ { "kind": "match", "value": "", "outbound": "direct" } ]
+    }"#
+    let cfg = std.json.decode<Config>(text) ?? Config {}
+    assert cfg.outbounds.len() == 2
+    assert cfg.outbounds[0].sni == "example.com" && cfg.outbounds[0].ca == "ca.pem"
+    assert cfg.outbounds[1].tls
+    validate(cfg)?
 }
 
 test "host:port parsing" {

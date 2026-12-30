@@ -3,6 +3,6 @@ Package {
     name: "vein"
     version: "0.3.0"
     entry: "vein.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["posix_spawnp", "signal"] }
     deps: [Dep { name: "regex", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }, Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }]
 }

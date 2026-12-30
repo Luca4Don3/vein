@@ -96,6 +96,7 @@ pub struct Session {
     pub has_ss: bool,
     pub ss: SsStream,
     pub has_vless: bool,
+    pub has_trojan: bool,
     pub vless_rx: VlessRx,
     pub has_ws: bool,
     pub ws_key: str,
@@ -129,6 +130,7 @@ pub struct Session {
     pub connect_deadline: u64,
     pub sniff_deadline: u64,
     pub last_ms: u64,
+    pub bridge_ctrl: i32,
 }
 
 pub struct Server {
@@ -182,6 +184,7 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         has_ss: false,
         ss: SsStream.empty(),
         has_vless: false,
+        has_trojan: false,
         vless_rx: VlessRx.new(),
         has_ws: false,
         ws_key: "",
@@ -215,6 +218,7 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         connect_deadline: 0,
         sniff_deadline: 0,
         last_ms: 0,
+        bridge_ctrl: -1,
     }
 }
 
@@ -412,6 +416,10 @@ pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll,
         if s.upstream_reg { unwatch(mut poll, s.upstream) }
         close_raw(s.upstream)
     }
+    if s.bridge_ctrl >= 0 {
+        close_raw(s.bridge_ctrl)
+        s.bridge_ctrl = -1
+    }
     if s.udp_client_fd >= 0 {
         unwatch(mut poll, s.udp_client_fd)
         close_raw(s.udp_client_fd)
@@ -525,7 +533,7 @@ pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
     }
 }
 
-pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Signals, std.os.Libc } {
+pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.sys.Signals, std.os.Libc } {
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
@@ -604,7 +612,7 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalW
     }
 }
 
-priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
+priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
     let id = raw >> 1
     let is_upstream = (raw & 1) == 1
     let held = srv.sessions.remove(id)

@@ -17,9 +17,12 @@ Status: pre-alpha, built and exercised with Blood `0.0.24` on Linux x86-64
 installed toolchain).
 Blood itself is pre-alpha; treat Vein as an engineering prototype, not a
 hardened production proxy. Crypto and TLS in Blood are explicitly unaudited.
-The proxy data plane does not terminate TLS: HTTPS is passed through as opaque
-bytes. Control-plane proxy-provider fetches do use Blood's early, unaudited TLS
-stack over HTTPS.
+The proxy data plane does not terminate inbound TLS: HTTPS through `direct` is
+passed through as opaque bytes. Outbound TLS for Trojan and for VLESS with
+`tls: true` runs in a one-connection Blood TLS child process over a socketpair
+(the TLS bridge described below), because Blood 0.0.24's linear TLS state cannot
+be stored in the `Map<u64, Session>` event loop. Control-plane proxy-provider
+fetches use the same early, unaudited Blood TLS stack over HTTPS.
 
 ## What works today
 
@@ -47,7 +50,9 @@ stack over HTTPS.
     `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, and
     `2022-blake3-chacha20-poly1305` (plus Shadowsocks AEAD-1 **UDP relay**).
   - `vless` v0 TCP outbound (`uuid`, IPv4/IPv6/domain addressing, and response
-    addon header stripping).
+    addon header stripping); set `tls: true` to carry it through the TLS bridge.
+  - `trojan` TCP outbound (`pass`, optional `sni` and `ca`), carried through the
+    TLS bridge with certificate verification.
   - **RFC 6455 WebSocket client transport** (`network: "ws"`, `ws-opts` path and
     `Host` header) for outbound proxies.
 - **Proxy Groups & Routing Modes** (Mihomo-style)
@@ -204,11 +209,13 @@ they are absent.
 | Field | Meaning |
 |---|---|
 | `name` | Unique name used by rules. `direct` and `reject` are added automatically. |
-| `kind` | `direct`, `reject`, `socks5`, `http`, `shadowsocks`/`ss`, or `vless`. |
-| `server` / `port` | Upstream proxy address for `socks5`/`http`/SS/VLESS. IP literals are preferred; DNS is resolved locally. |
-| `username` / `pass` | Optional upstream SOCKS5/HTTP Basic auth, or the Shadowsocks pass/PSK (base64 for SS2022). |
+| `kind` | `direct`, `reject`, `socks5`, `http`, `shadowsocks`/`ss`, `vless`, or `trojan`. |
+| `server` / `port` | Upstream proxy address for `socks5`/`http`/SS/VLESS/Trojan. IP literals are preferred; DNS is resolved locally. |
+| `username` / `pass` | Optional upstream SOCKS5/HTTP Basic auth, the Shadowsocks pass/PSK (base64 for SS2022), or the Trojan `pass` field. |
 | `cipher` | Shadowsocks cipher: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, or a `2022-blake3-*` name. |
 | `uuid` | VLESS UUID (v0 TCP request). |
+| `tls` | VLESS only: when `true`, wrap the TCP stream in TLS through the TLS bridge (default `false`, plaintext with a startup warning). Trojan is always TLS. |
+| `sni` / `ca` | TLS server name (defaults to `server`) and optional PEM CA file for the TLS bridge; without `ca` the system trust store is used. `servername` is accepted as a YAML alias for `sni`. Certificate verification cannot be disabled. |
 | `network` / `ws_path` / `ws_host` | `"ws"` enables the RFC 6455 client transport; the other two set the request path and Host header. |
 
 ### Proxy groups and routing modes
@@ -317,6 +324,7 @@ src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
 src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
 src/tls_http.blood      blocking HTTPS client for control-plane provider fetches
+src/tls_bridge.blood    per-connection TLS bridge child (--tls-bridge) and spawn helper
 src/trojan.blood        SHA-224 + Trojan CONNECT request header codec
 src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
@@ -398,8 +406,8 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 ## Limits and next steps
 
 - SOCKS5 `UDP ASSOCIATE` is implemented, but UDP relay is only available for
-  `direct` and Shadowsocks AEAD-1. Flows routed to `socks5`, `http`, `vless` or
-  SS2022 are dropped (fail closed) instead of being sent directly; TPROXY UDP,
+  `direct` and Shadowsocks AEAD-1. Flows routed to `socks5`, `http`, `vless`,
+  `trojan` or SS2022 are dropped (fail closed) instead of being sent directly; TPROXY UDP,
   upstream SOCKS5 UDP and a userspace TUN/TCP stack are future work.
 - Transparent original-destination decoding is IPv4-only. `redirect` is the
   tested mode; `tproxy` is implemented but needs CAP_NET_ADMIN and an IPv4
@@ -411,8 +419,17 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
   in-memory ring for `/logs` (REST and WS, with `?level=`). `/stats` remains the
   live counter view.
 - Outbounds: `direct`, `reject`, `socks5`, `http`, Shadowsocks (AEAD/2022 TCP,
-  AEAD-1 UDP) and VLESS v0 TCP. No VMess, Trojan, TUIC, Hysteria or WireGuard
-  outbounds yet; adding one means a handshake plus a stream transformer.
+  AEAD-1 UDP), VLESS v0 TCP (optionally over TLS) and Trojan TCP over TLS. No
+  VMess, TUIC, Hysteria or WireGuard outbounds yet; adding one means a handshake
+  plus a stream transformer.
+- Trojan and VLESS-TLS run one TLS bridge child process per TCP connection. The
+  child uses Linux `/proc/self/exe` to start `vein --tls-bridge`; a session keeps
+  an extra control socket so the child exits as soon as the session is closed.
+  Process startup costs are paid per connection, and the child shares the same
+  user and inherited stdio rather than being a security sandbox.
+- URL health probes are implemented for direct/SOCKS5/HTTP/Shadowsocks and
+  plaintext VLESS; Trojan and VLESS-TLS currently fall back to a plain TCP
+  connect probe, which does not verify TLS or exercise the proxy protocol.
 - Single-threaded; CPU-bound crypto runs on the event loop and will need a
   worker pool or per-connection tasks at higher throughput.
 - Hot reload via `SIGHUP` or `PUT /configs` rebuilds rules, outbounds, proxy
@@ -421,13 +438,33 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - While Blood is pre-alpha, use this behind a real proxy/tunnel for evaluation,
   not as the only security boundary.
 
+## TLS bridge
+
+Blood 0.0.24's `tls.io.Handshake` and `tls.io.Stream` are linear types, while
+`Server.sessions` is a `Map<u64, Session>` and Blood collections require
+`Discard` elements. A TLS stream therefore cannot live inside `Session`.
+
+For Trojan and VLESS with `tls: true`, Vein starts the same executable with
+`--tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca]` through `posix_spawnp` and a
+Unix socketpair for plaintext I/O, plus a second socketpair for lifetime
+control. The child owns the linear TLS handshake/stream, connects to the proxy
+server, verifies the certificate against the system trust store or the given
+`ca` PEM file, and relays plaintext to and from the parent socketpair. The
+parent stores only raw descriptors in `Session`; its event loop is unchanged.
+The child is reaped automatically via `SIGCHLD` and exits when its control
+socket closes.
+
+The bridge is TCP-only and does not support certificate pinning, skipping
+verification, REALITY or post-quantum groups. The TLS stack remains Blood's
+early, unaudited implementation.
+
 ## Security notes
 
 - See [docs/crypto.md](docs/crypto.md) for the threat model and crypto policy.
-  In this build VLESS is **plaintext** (no TLS data plane yet) and triggers a
-  startup warning; Shadowsocks AEAD-1 is legacy and also warned about. Blood TLS
-  is unaudited and has no hybrid post-quantum group, so Vein does not claim PQ
-  or production security.
+  VLESS is **plaintext** unless `tls: true` is set and triggers a startup
+  warning; Trojan always uses TLS through the bridge. Shadowsocks AEAD-1 is
+  legacy and also warned about. Blood TLS is unaudited and has no hybrid
+  post-quantum group, so Vein does not claim PQ or production security.
 - Bind management/API listeners to loopback. `mixed`/`http` inbounds are open
   proxies unless `username` is set; set it on anything reachable. The controller
   can reload config, switch groups and close connections, so a non-loopback API
@@ -438,8 +475,10 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - Control-plane HTTPS provider fetches use Blood's early TLS stack. Supply `ca`
   for a private CA and treat this path as unaudited; it is not suitable as a
   production trust boundary yet.
-- HTTPS is passed through; Vein does not see or validate certificates. Do not
-  describe it as TLS interception.
+- HTTPS routed through `direct` is passed through; Vein does not see or validate
+  those end-to-end certificates. For Trojan/VLESS-TLS outbounds, the TLS bridge
+  does validate the proxy server certificate. Do not describe either path as TLS
+  interception.
 - Config can contain proxy credentials. Keep it `chmod 600` and out of Git if
   it holds real secrets. `config.example.json` contains placeholders only.
 - Transparent mode requires root/CAP_NET_ADMIN. Test the rules on a disposable

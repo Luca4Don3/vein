@@ -221,7 +221,7 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                             udp_drop(mut srv, mut s, out.name, "unsupported Shadowsocks cipher")
                         }
                     },
-                    .Socks5 | .Http | .Vless => {
+                    .Socks5 | .Http | .Vless | .Trojan => {
                         udp_drop(mut srv, mut s, out.name, "outbound does not support UDP")
                     },
                 }

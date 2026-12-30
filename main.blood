@@ -12,7 +12,9 @@ priv fn warn_insecure(cfg: Config) needs { std.sys.Stdio } {
     for ob in cfg.outbounds {
         let kind = ascii_lower(ob.kind.trim())
         if kind == "vless" {
-            std.sys.Stdio.eprintln("vein: warning: vless outbound ${ob.name} has no TLS transport; traffic is plaintext")
+            if !ob.tls {
+                std.sys.Stdio.eprintln("vein: warning: vless outbound ${ob.name} has no TLS transport; traffic is plaintext")
+            }
         } else if kind == "shadowsocks" || kind == "ss" {
             let cipher = ascii_lower(ob.cipher.trim())
             if !cipher.starts_with("2022-") {
@@ -22,7 +24,7 @@ priv fn warn_insecure(cfg: Config) needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Tty, std.sys.ProcSys, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 0 {
         usage()
@@ -30,6 +32,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
     }
     if args[0] == "--tui" || args[0] == "--tui-dump" {
         return run_tui(args)
+    }
+    if args[0] == "--tls-bridge" {
+        return run_tls_bridge(args)
     }
     let path = args[0].clone()
     let cfg = try { load_config(path)? } catch {

@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+priv const BRIDGE_BUF: u64 = 65536
+priv const TOKEN_PARENT: u64 = 1
+priv const TOKEN_TLS: u64 = 2
+priv const TOKEN_CTRL: u64 = 3
+
+priv fn bridge_log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein tls-bridge: $msg")
+}
+
+/// Spawn a one-connection TLS bridge child and return the parent end of its
+/// socketpair. The child holds all linear TLS state, so the main event loop only
+/// sees a plain full-duplex socket descriptor.
+pub fn spawn_tls_bridge(addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(i32, i32)> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
+    let .Some(pair) = pair_opt else { return .None }
+    let (parent_fd, child_fd) = pair
+    let ctrl_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
+    let .Some(ctrl_pair) = ctrl_opt else {
+        std.os.close_quiet(move parent_fd)
+        std.os.close_quiet(move child_fd)
+        return .None
+    }
+    let (ctrl_parent_fd, ctrl_child_fd) = ctrl_pair
+    let parent_raw = std.os.into_raw(move parent_fd)
+    let child_raw = std.os.into_raw(move child_fd)
+    let ctrl_parent_raw = std.os.into_raw(move ctrl_parent_fd)
+    let ctrl_child_raw = std.os.into_raw(move ctrl_child_fd)
+    let exe_opt: Option<str> = try { .Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch { _ => .None }
+    let exe = exe_opt ?? "vein"
+    let cleared = try {
+        let _ = std.os.Libc.fcntl(child_raw, std.os.F_SETFD, 0)?
+        let _ = std.os.Libc.fcntl(ctrl_child_raw, std.os.F_SETFD, 0)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !cleared {
+        close_raw(parent_raw)
+        close_raw(child_raw)
+        close_raw(ctrl_parent_raw)
+        close_raw(ctrl_child_raw)
+        return .None
+    }
+    let argv: Vec<str> = [exe.clone(), "--tls-bridge", "${child_raw}", "${ctrl_child_raw}", addr.text(), sni.clone(), ca.clone()]
+    let envp: Vec<str> = []
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.sys.SIG_IGN)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let started = try {
+        let _ = std.sys.ProcSys.spawn_attrs(mut pid, exe, .None, .None, argv, envp)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    close_raw(child_raw)
+    close_raw(ctrl_child_raw)
+    if !started {
+        close_raw(parent_raw)
+        close_raw(ctrl_parent_raw)
+        return .None
+    }
+    .Some((parent_raw, ctrl_parent_raw))
+}
+
+/// Entry point for `vein --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca]`.
+pub fn run_tls_bridge(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    if args.len() < 5 {
+        bridge_log("usage: --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca]")
+        return 2
+    }
+    let fd_u64 = std.num.parse_u64(args[1]) ?? 0
+    let ctrl_u64 = std.num.parse_u64(args[2]) ?? 0
+    let sni = args[4].clone()
+    let ca = if args.len() >= 6 { args[5].clone() } else { "" }
+    let addr_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(args[3])?) } catch { _ => .None }
+    let .Some(addr) = addr_opt else {
+        bridge_log("bad target address ${args[3]}")
+        return 2
+    }
+    bridge_run(fd_u64.to_i32(), ctrl_u64.to_i32(), addr, sni, ca)
+}
+
+priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    if !set_nonblocking_raw(parent_raw) {
+        bridge_log("cannot make parent socket nonblocking")
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    if !set_nonblocking_raw(ctrl_raw) {
+        bridge_log("cannot make control socket nonblocking")
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let tls_opt: Option<std.os.Fd> = try {
+        .Some(std.os.tcp_connect_addr(addr, .Some(std.os.Timespec { sec: 8, nsec: 0 }))?)
+    } catch { _ => .None }
+    let .Some(tls_fd) = tls_opt else {
+        bridge_log("connect to ${addr.text()} failed")
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let tls_raw = std.os.into_raw(move tls_fd)
+    if !set_nonblocking_raw(tls_raw) {
+        bridge_log("cannot make TLS socket nonblocking")
+        close_raw(tls_raw)
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let roots_opt: Option<tls.TrustStore> = if ca.len() > 0 {
+        let pem_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(ca)?) } catch { _ => .None }
+        let .Some(pem) = pem_opt else {
+            bridge_log("cannot read CA ${ca}")
+            close_raw(tls_raw)
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            return 1
+        }
+        try { .Some(tls.TrustStore.from_pem(pem.view_of())?) } catch { _ => .None }
+    } else {
+        try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+    }
+    let .Some(roots) = roots_opt else {
+        bridge_log("cannot build trust store")
+        close_raw(tls_raw)
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let seed_bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { _ => .None }
+    let .Some(rb) = seed_bytes_opt else {
+        bridge_log("random seed failed")
+        close_raw(tls_raw)
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = rb[i] }
+    let name = if parse_ip(sni) is .Some(ip) {
+        match ip {
+            .V4(v4) => tls.ServerName.Ip4 { addr: v4.bits() },
+            .V6(v6) => {
+                let oct = v6.octets()
+                tls.ServerName.Ip6 { hi: std.bytes.load_u64_be(oct, 0), lo: std.bytes.load_u64_be(oct, 8) }
+            },
+        }
+    } else {
+        tls.ServerName.Dns { name: ascii_lower(sni) }
+    }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: [] }
+    let hs = tls.io.Handshake.client(cfg, std.os.from_raw(tls_raw), seed, std.sys.Clock.wall(), now_ms(), 10_000)
+    let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(poll) = poll_opt else {
+        bridge_log("poll open failed")
+        hs.close()
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        return 1
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let hs_ctrl_buf = std.bytes.Bytes.new()
+    let _ = watch(mut poll, ctrl_raw, TOKEN_CTRL, std.sys.Interest.of(.Readable))
+    let result: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs, registered: bool = false) {
+        match recv_into(ctrl_raw, mut hs_ctrl_buf, 8) {
+            .Ended | .Failed => {
+                cur.close()
+                break .None
+            },
+            .Moved(_n) => { hs_ctrl_buf.clear() },
+            .Blocked => (),
+        }
+        let drive_opt: Option<tls.io.Drive> = try { .Some(cur.drive(now_ms())?) } catch {
+            tls.io.HandshakeError.Timeout => {
+                bridge_log("TLS handshake timeout for ${addr.text()}")
+                .None
+            },
+            tls.io.HandshakeError.Io => {
+                bridge_log("TLS handshake I/O failed for ${addr.text()}")
+                .None
+            },
+            tls.io.HandshakeError.Protocol => {
+                bridge_log("TLS handshake rejected for ${addr.text()} (protocol or certificate)")
+                .None
+            },
+        }
+        let .Some(drive) = drive_opt else { break .None }
+        match drive {
+            .Open { stream } => break .Some(stream),
+            .Waiting { hs: next } => {
+                let wants = next.wants_write()
+                let interest = if wants {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ok = if !registered {
+                    watch(mut poll, tls_raw, TOKEN_TLS, interest)
+                } else {
+                    let _ = rewatch(mut poll, tls_raw, TOKEN_TLS, interest)
+                    true
+                }
+                if !ok {
+                    next.close()
+                    break .None
+                }
+                let waited = try { let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000))?; true } catch { _ => false }
+                if !waited {
+                    next.close()
+                    break .None
+                }
+                continue(next, true)
+            },
+        }
+    }
+    let .Some(stream) = result else {
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        std.sys.Poll.close(mut poll) ?? ()
+        return 1
+    }
+    unwatch(mut poll, tls_raw)
+    unwatch(mut poll, ctrl_raw)
+    let to_tls = std.bytes.Bytes.new()
+    let to_parent = std.bytes.Bytes.new()
+    let parent_read_closed = false
+    let tls_read_closed = false
+    let running = true
+    let par_reg = false
+    let tls_reg = false
+    let br_failed = false
+    let ctrl_buf = std.bytes.Bytes.new()
+    let ctrl_reg = watch(mut poll, ctrl_raw, TOKEN_CTRL, std.sys.Interest.of(.Readable))
+    if !ctrl_reg {
+        close_raw(parent_raw)
+        close_raw(ctrl_raw)
+        std.sys.Poll.close(mut poll) ?? ()
+        match stream.shutdown_write() {
+            .Done => (),
+            .Pending { closing } => closing.close(),
+            .Failed { error: _ } => (),
+        }
+        return 1
+    }
+    while running {
+        match recv_into(ctrl_raw, mut ctrl_buf, 8) {
+            .Ended | .Failed => { running = false; continue },
+            .Moved(_n) => { ctrl_buf.clear() },
+            .Blocked => (),
+        }
+        if to_parent.len() > 0 {
+            match flush(mut to_parent, parent_raw) {
+                .Ended => { running = false; continue },
+                .Failed => { br_failed = true; running = false; continue },
+                _ => (),
+            }
+        }
+        if !tls_read_closed && to_parent.len() < BRIDGE_BUF {
+            loop (drained: bool = false) {
+                if drained || tls_read_closed || to_parent.len() >= BRIDGE_BUF {
+                    break
+                }
+                let (s2, flow) = stream.read(mut to_parent)
+                stream = s2
+                match flow {
+                    .Moved { n: _ } => continue(true),
+                    .Blocked => break,
+                    .Ended => { tls_read_closed = true; break },
+                    .Failed { error: _ } => { br_failed = true; running = false; break },
+                }
+            }
+            if !running { continue }
+        }
+        if to_tls.len() > 0 {
+            let (s2, flow) = stream.write(to_tls.view_of())
+            stream = s2
+            match flow {
+                .Moved { n } => { to_tls.consume(n) },
+                .Blocked => (),
+                .Ended => { tls_read_closed = true },
+                .Failed { error: _ } => { br_failed = true; running = false; continue },
+            }
+        }
+        match stream.flush() {
+            .Failed { error: _ } => { br_failed = true; running = false; continue },
+            _ => (),
+        }
+        if !parent_read_closed && to_tls.len() < BRIDGE_BUF {
+            match recv_into(parent_raw, mut to_tls, 16384) {
+                .Moved(_n) => (),
+                .Blocked => (),
+                .Ended => { parent_read_closed = true },
+                .Failed => { br_failed = true; running = false; continue },
+            }
+        }
+        if tls_read_closed && to_parent.len() == 0 {
+            running = false
+            continue
+        }
+        let pe = std.sys.Interest.empty()
+        if !parent_read_closed && to_tls.len() < BRIDGE_BUF { pe = pe.union(std.sys.Interest.of(.Readable)) }
+        if to_parent.len() > 0 { pe = pe.union(std.sys.Interest.of(.Writable)) }
+        let te = std.sys.Interest.empty()
+        if !tls_read_closed && to_parent.len() < BRIDGE_BUF { te = te.union(std.sys.Interest.of(.Readable)) }
+        if stream.wants_write() || to_tls.len() > 0 { te = te.union(std.sys.Interest.of(.Writable)) }
+        if pe.is_empty() && te.is_empty() {
+            running = false
+            continue
+        }
+        if pe.is_empty() {
+            if par_reg { unwatch(mut poll, parent_raw); par_reg = false }
+        } else if !par_reg {
+            par_reg = watch(mut poll, parent_raw, TOKEN_PARENT, pe)
+        } else {
+            let _ = rewatch(mut poll, parent_raw, TOKEN_PARENT, pe)
+        }
+        if te.is_empty() {
+            if tls_reg { unwatch(mut poll, tls_raw); tls_reg = false }
+        } else if !tls_reg {
+            tls_reg = watch(mut poll, tls_raw, TOKEN_TLS, te)
+        } else {
+            let _ = rewatch(mut poll, tls_raw, TOKEN_TLS, te)
+        }
+        if ctrl_reg || par_reg || tls_reg {
+            let waited = try { let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000))?; true } catch { _ => false }
+            if !waited { br_failed = true; running = false }
+        }
+    }
+    if par_reg { unwatch(mut poll, parent_raw) }
+    if tls_reg { unwatch(mut poll, tls_raw) }
+    if ctrl_reg { unwatch(mut poll, ctrl_raw) }
+    match stream.shutdown_write() {
+        .Done => (),
+        .Pending { closing } => closing.close(),
+        .Failed { error: _ } => (),
+    }
+    close_raw(parent_raw)
+    close_raw(ctrl_raw)
+    std.sys.Poll.close(mut poll) ?? ()
+    if br_failed { 1 } else { 0 }
+}

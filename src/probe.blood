@@ -182,7 +182,7 @@ priv fn probe_begin_proto(mut p: ActiveProbe, now_unix: u64) -> bool needs { std
             p.phase = .HttpRead
             probe_send_bytes(mut p, framed.view_of())
         },
-        .Reject => false,
+        .Reject | .Trojan => false,
     }
 }
 

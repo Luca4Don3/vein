@@ -25,7 +25,7 @@ pub fn flush_client(mut s: Session) -> bool needs { std.sys.Net } {
     }
 }
 
-priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
+priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
     if readable || writable { s.last_ms = now_ms() }
     if dead && !writable { return false }
     if writable {
@@ -334,7 +334,7 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
 }
 
 /// Close idle sessions and fail connections that never completed.
-pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     let ids: Vec<u64> = []
     for k in srv.sessions.keys_view() { ids.push(k) }

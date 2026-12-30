@@ -164,6 +164,9 @@ priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
     let port_u64 = std.num.parse_u64(unquote_yaml(m.get_cloned("port") ?? "0")) ?? 0
     let ws_path = unquote_yaml(m.get_cloned("ws-path") ?? "/")
     let ws_host = unquote_yaml(m.get_cloned("ws-host") ?? "")
+    let sni = unquote_yaml(m.get_cloned("sni") ?? m.get_cloned("servername") ?? "")
+    let ca = unquote_yaml(m.get_cloned("ca") ?? "")
+    let tls_raw = ascii_lower(unquote_yaml(m.get_cloned("tls") ?? "false"))
     if m.get_cloned("ws-opts") is .Some(raw_ws) {
         let wsm = parse_flow_map(raw_ws)
         if wsm.get_cloned("path") is .Some(p) {
@@ -188,6 +191,9 @@ priv fn proxy_from_map(m: Map<str, str>) -> OutboundCfg {
         network: unquote_yaml(m.get_cloned("network") ?? "tcp"),
         ws_path: if ws_path.len() == 0 { "/" } else { ws_path },
         ws_host: ws_host,
+        sni: sni,
+        ca: ca,
+        tls: tls_raw == "true" || tls_raw == "1",
     }
 }
 
@@ -737,6 +743,25 @@ rule-providers:
     assert p.ca == "./ca.pem" && p.interval_s == 600
     let .Some(q) = cfg.rule_providers.get_cloned("inline") else { assert false; return }
     assert q.type == "https" && q.behavior == "classical" && q.url == "https://example.com/r.txt"
+}
+
+test "parse trojan and vless tls proxies from YAML" {
+    let yaml = r#"
+proxies:
+  - name: tj
+    type: trojan
+    server: 127.0.0.1
+    port: 443
+    pass: secret
+    sni: localhost
+    ca: ./ca.pem
+  - { name: vl, type: vless, server: 127.0.0.1, port: 443, uuid: 550e8400-e29b-41d4-a716-446655440000, tls: true, servername: localhost }
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.outbounds.len() == 2
+    assert cfg.outbounds[0].kind == "trojan" && cfg.outbounds[0].pass == "secret"
+    assert cfg.outbounds[0].sni == "localhost" && cfg.outbounds[0].ca == "./ca.pem"
+    assert cfg.outbounds[1].tls && cfg.outbounds[1].sni == "localhost"
 }
 
 test "parse logical rules from YAML" {
