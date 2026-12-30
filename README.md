@@ -105,7 +105,8 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
     graceful shutdown via Blood `std.sys.Signals`.
   - Non-blocking active delay probing: fast TCP connect **and** end-to-end HTTP
     `url-test` probes (`GET /proxies/:name/delay?url=...&timeout=...`) through
-    any outbound (including SS/VLESS/WS) with timestamped delay history ring.
+    any outbound (including SS/VLESS/WS/Trojan and VLESS-TLS via the TLS
+    bridge) with timestamped delay history ring.
   - Per-session idle timeout, connect timeout, non-blocking relay, backpressure
     and half-close handling; 1 MiB transfers verified byte-for-byte.
 
@@ -444,9 +445,10 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
   an extra control socket so the child exits as soon as the session is closed.
   Process startup costs are paid per connection, and the child shares the same
   user and inherited stdio rather than being a security sandbox.
-- URL health probes are implemented for direct/SOCKS5/HTTP/Shadowsocks and
-  plaintext VLESS; Trojan and VLESS-TLS currently fall back to a plain TCP
-  connect probe, which does not verify TLS or exercise the proxy protocol.
+- URL health probes are implemented for direct/SOCKS5/HTTP/Shadowsocks, VLESS,
+  and Trojan/VLESS-TLS through the TLS bridge. Bare periodic probes (no URL)
+  for Trojan/VLESS-TLS still use a direct TCP connect and do not verify TLS or
+  exercise the proxy protocol.
 - Single-threaded; CPU-bound crypto runs on the event loop and will need a
   worker pool or per-connection tasks at higher throughput.
 - Hot reload via `SIGHUP` or `PUT /configs` rebuilds rules, outbounds, proxy

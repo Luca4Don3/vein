@@ -93,8 +93,9 @@ compatibility and performance costs and should be measured before enabling.
   around Blood 0.0.24's linear TLS types not fitting in `Map<u64, Session>`,
   but adds process startup cost and a same-user child process; it is not a
   sandbox. The child exits when its control socket closes.
-- URL health probes are not implemented for Trojan or VLESS-TLS; their probes
-  only perform a plain TCP connect and do not verify TLS or the proxy protocol.
+- URL health probes for Trojan and VLESS-TLS run through the TLS bridge and
+  exercise the proxy protocol; bare periodic probes without a URL still only
+  perform a plain TCP connect and do not verify TLS.
 - TLS certificate pinning / skipping verification are not supported; the bridge
   verifies certificates via the system trust store or an explicit `ca` PEM.
 - DoT/DoH DNS exchanges run synchronously on the DNS path with a deadline; they

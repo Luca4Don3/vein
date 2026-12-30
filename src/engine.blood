@@ -520,8 +520,7 @@ pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
     for k in srv.probes.active.keys_view() { pids.push(k) }
     for pid in pids {
         if srv.probes.active.remove(pid) is .Some(p) {
-            unwatch(mut poll, p.fd)
-            close_raw(p.fd)
+            close_probe_fd(mut poll, p)
         }
     }
     for l in srv.listeners {

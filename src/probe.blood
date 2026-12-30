@@ -17,6 +17,7 @@ pub enum ProbePhase {
 pub struct ActiveProbe {
     pub id: u64
     pub fd: i32
+    pub bridge_ctrl: i32
     pub ob: Outbound
     pub proxy_name: str
     pub phase: ProbePhase
@@ -99,19 +100,25 @@ priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_
 }
 
 priv fn probe_fail(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, status: u16, reason: str, msg: str, now: u64) needs { std.sys.Poll, std.sys.Net } {
-    unwatch(mut poll, p.fd)
-    close_raw(p.fd)
+    close_probe_fd(mut poll, p)
     srv.pm.record_failure(p.proxy_name, now)
     finish_api_probe(mut srv, mut poll, p.api_session_id, status, reason, "{\"message\":\"$msg\"}")
 }
 
 priv fn probe_succeed(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, now: u64) needs { std.sys.Poll, std.sys.Net } {
-    unwatch(mut poll, p.fd)
-    close_raw(p.fd)
+    close_probe_fd(mut poll, p)
     let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
     let delay = if elapsed == 0 { 1 } else { elapsed }
     srv.pm.record_success(p.proxy_name, delay, now)
     finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", "{\"delay\":$delay}")
+}
+
+pub fn close_probe_fd(mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll, std.sys.Net } {
+    unwatch(mut poll, p.fd)
+    close_raw(p.fd)
+    if p.bridge_ctrl >= 0 {
+        close_raw(p.bridge_ctrl)
+    }
 }
 
 priv fn probe_send_bytes(mut p: ActiveProbe, data: [u8]) -> bool needs { std.sys.Random } {
@@ -182,7 +189,12 @@ priv fn probe_begin_proto(mut p: ActiveProbe, now_unix: u64) -> bool needs { std
             p.phase = .HttpRead
             probe_send_bytes(mut p, framed.view_of())
         },
-        .Reject | .Trojan => false,
+        .Trojan => {
+            let framed = trojan_request(p.ob.pass.clone(), p.target_host.clone(), p.target_port, get_req)
+            p.phase = .HttpRead
+            probe_send_bytes(mut p, framed.view_of())
+        },
+        .Reject => false,
     }
 }
 
@@ -197,7 +209,7 @@ priv fn probe_sync_interest(mut poll: std.sys.Poller, p: ActiveProbe) needs { st
 
 /// Start a non-blocking TCP or end-to-end HTTP delay probe for a concrete outbound.
 /// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
-pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     if ob.kind is .Reject {
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
@@ -225,12 +237,84 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"resolve failed\"}")
         return false
     }
+    let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
+    let use_bridge = (ob.kind is .Trojan || (ob.kind is .Vless && ob.tls)) && is_http
+    if use_bridge {
+        let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
+        let bridge_opt = spawn_tls_bridge(addr, sni, ob.ca.clone())
+        let .Some(bridge_fds) = bridge_opt else {
+            srv.pm.record_failure(ob.name, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"bridge spawn failed\"}")
+            return false
+        }
+        let (parent_raw, ctrl_raw) = bridge_fds
+        if !set_nonblocking_raw(parent_raw) {
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            srv.pm.record_failure(ob.name, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"nonblock failed\"}")
+            return false
+        }
+        let pid = srv.probes.next_id
+        srv.probes.next_id += 1
+        let p = ActiveProbe {
+            id: pid,
+            fd: parent_raw,
+            bridge_ctrl: ctrl_raw,
+            ob: ob.clone(),
+            proxy_name: ob.name.clone(),
+            phase: .HttpRead,
+            is_http: true,
+            target_host: target_host,
+            target_port: target_port,
+            target_path: target_path,
+            has_ws: false,
+            ws_key: "",
+            ws_raw_in: std.bytes.Bytes.new(),
+            has_ss: false,
+            ss: SsStream.empty(),
+            has_vless: false,
+            vless_rx: VlessRx.new(),
+            to_up: std.bytes.Bytes.new(),
+            rx_buf: std.bytes.Bytes.new(),
+            started_ms: now,
+            deadline_ms: now + lim,
+            api_session_id: api_session_id,
+        }
+        if !probe_begin_proto(mut p, unix_secs()) {
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            srv.pm.record_failure(ob.name, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe init failed\"}")
+            return false
+        }
+        if flush(mut p.to_up, parent_raw) is .Failed {
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            srv.pm.record_failure(ob.name, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe send failed\"}")
+            return false
+        }
+        let init_int = if p.to_up.len() > 0 {
+            std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable))
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        if !watch(mut poll, parent_raw, TOKEN_PROBE | pid, init_int) {
+            close_raw(parent_raw)
+            close_raw(ctrl_raw)
+            srv.pm.record_failure(ob.name, now)
+            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"poll register failed\"}")
+            return false
+        }
+        srv.probes.active.insert(pid, p)
+        return true
+    }
     let conn = try { std.sys.Net.connect_start(addr)? } catch { std.sys.IoError { .. } => {
         srv.pm.record_failure(ob.name, now)
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
         return false
     } }
-    let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
     match conn {
         .Connected(fd) => {
             if !is_http {
@@ -251,6 +335,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             let p = ActiveProbe {
                 id: pid,
                 fd: raw,
+                bridge_ctrl: -1,
                 ob: ob.clone(),
                 proxy_name: ob.name.clone(),
                 phase: .TcpConnect,
@@ -310,6 +395,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             srv.probes.active.insert(pid, ActiveProbe {
                 id: pid,
                 fd: raw,
+                bridge_ctrl: -1,
                 ob: ob.clone(),
                 proxy_name: ob.name.clone(),
                 phase: .TcpConnect,
@@ -591,7 +677,7 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
 }
 
 /// Expire timed-out probes and launch periodic background healthchecks when due.
-pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     let expired: Vec<u64> = []
     for pid in srv.probes.active.keys_view() {
@@ -604,8 +690,7 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
     for pid in expired {
         let held = srv.probes.active.remove(pid)
         if held is .Some(p) {
-            unwatch(mut poll, p.fd)
-            close_raw(p.fd)
+            close_probe_fd(mut poll, p)
             srv.pm.record_failure(p.proxy_name, now)
             finish_api_probe(mut srv, mut poll, p.api_session_id, 504, "Gateway Timeout", "{\"message\":\"timeout\"}")
         }
