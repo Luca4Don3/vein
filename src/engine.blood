@@ -147,6 +147,7 @@ pub struct Server {
     pub resolve_cache: Map<str, str>,
     pub raw_geo: Map<str, Vec<Cidr>>,
     pub rule_provider_due: Map<str, u64>,
+    pub proxy_provider_due: Map<str, u64>,
     pub next_id: u64,
     pub stats: Stats,
     pub buffer: u64,
@@ -255,6 +256,7 @@ priv fn new_stats() -> Stats {
 pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { ConfigError, std.sys.IoError } {
     let raw_geo = geo.clone()
     let provider_due = rule_provider_schedule(cfg, now_ms())
+    let proxy_due = proxy_provider_schedule(cfg, now_ms())
     let rules = build_rules_with_providers(cfg.rules, move geo, move providers, "direct")?
     let outbounds = build_outbounds(cfg.outbounds)
     let pm = build_proxy_manager(cfg.proxy_groups, outbounds, cfg.mode)?
@@ -336,6 +338,7 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move providers: Ma
         resolve_cache: Map.new(),
         raw_geo: raw_geo,
         rule_provider_due: provider_due,
+        proxy_provider_due: proxy_due,
         next_id: 1,
         stats: new_stats(),
         buffer: buffer,
@@ -603,6 +606,7 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalW
         probe_tick(mut srv, mut poll)
         ws_tick(mut srv, mut poll)
         refresh_rule_providers(mut srv)
+        refresh_proxy_providers(mut srv)
         if srv.dns.enabled {
             let timed_out = expire(mut srv.dns, mut poll, now_ms())
             for done in timed_out {

@@ -27,6 +27,7 @@ private free functions.
 - `src/{http,socks5,dns_*,sniff,ws}.blood` wire codecs.
 - `src/{ss,vless,trojan,udp_relay,groups,probe}.blood` outbounds/codecs, UDP relay, groups, health probes.
 - `src/tls_bridge.blood` per-connection TLS bridge child (`vein --tls-bridge`) and `posix_spawnp` helper; keeps linear TLS state out of `Session`.
+- `src/{rule_refresh,provider_refresh}.blood` periodic remote rule/proxy-provider refresh.
 - `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
 - `src/tui.blood` terminal-only controller client (`vein --tui`; no GUI).
 - `src/{rules,config,transparent,net_io,route,util}.blood` support.

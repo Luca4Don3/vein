@@ -412,6 +412,32 @@ pub fn rule_provider_schedule(cfg: Config, now: u64) -> Map<str, u64> {
     due
 }
 
+/// Initial due time for periodic remote proxy-provider refreshes.
+pub fn proxy_provider_schedule(cfg: Config, now: u64) -> Map<str, u64> {
+    let due: Map<str, u64> = Map.new()
+    for name in cfg.proxy_providers.keys_view() {
+        if cfg.proxy_providers.get_view(name) is .Some(p) {
+            let kind = ascii_lower(if p.type.trim().len() > 0 { p.type.trim() } else { p.kind.trim() })
+            if (kind == "http" || kind == "https") && p.interval_s > 0 {
+                due.insert(ascii_lower(name), now + p.interval_s * 1000)
+            }
+        }
+    }
+    due
+}
+
+test "remote proxy provider schedule uses interval and skips local or zero" {
+    let cfg = Config {}
+    cfg.proxy_providers.insert("Remote", ProxyProviderCfg { type: "http", interval_s: 5 })
+    cfg.proxy_providers.insert("Off", ProxyProviderCfg { type: "https", interval_s: 0 })
+    cfg.proxy_providers.insert("Local", ProxyProviderCfg { path: "./p.yaml", interval_s: 5 })
+    let due = proxy_provider_schedule(cfg, 1000)
+    let .Some(t) = due.get_cloned("remote") else { assert false; return }
+    assert t == 6000
+    assert !due.contains("off")
+    assert !due.contains("local")
+}
+
 test "remote rule provider schedule uses interval and skips zero" {
     let cfg = Config {}
     cfg.rule_providers.insert("Remote", RuleProviderCfg { interval_s: 5 })

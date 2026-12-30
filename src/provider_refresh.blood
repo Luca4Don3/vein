@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Refresh remote proxy providers by running the existing hot-reload path when due.
+pub fn refresh_proxy_providers(mut srv: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    let now = now_ms()
+    let due_names: Vec<str> = []
+    for name in srv.cfg.proxy_providers.keys_view() {
+        let .Some(pcfg) = srv.cfg.proxy_providers.get_cloned(name) else { continue }
+        let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { pcfg.kind.trim() })
+        if pcfg.interval_s == 0 || (kind != "http" && kind != "https") {
+            continue
+        }
+        let key = ascii_lower(name)
+        let due = srv.proxy_provider_due.get_cloned(key) ?? 0
+        if now >= due {
+            due_names.push(name.clone())
+        }
+    }
+    if due_names.len() == 0 {
+        return
+    }
+    for name in due_names {
+        let key = ascii_lower(name)
+        let pcfg = srv.cfg.proxy_providers.get_cloned(name) ?? ProxyProviderCfg {}
+        srv.proxy_provider_due.insert(key, now + pcfg.interval_s * 1000)
+    }
+    if srv.config_path.len() == 0 {
+        srv.logger.log(.Warning, "proxy provider refresh skipped: no config path")
+        return
+    }
+    let rule_due_before = srv.rule_provider_due.clone()
+    match reload_config(mut srv, srv.config_path.clone()) {
+        .Ok(()) => {
+            for name in rule_due_before.keys_view() {
+                if srv.rule_provider_due.contains(name) {
+                    let due = rule_due_before.get_cloned(name) ?? 0
+                    srv.rule_provider_due.insert(name.clone(), due)
+                }
+            }
+            srv.logger.log(.Info, "proxy providers: refreshed")
+        },
+        .Err(msg) => {
+            srv.logger.log(.Warning, "proxy provider refresh failed: $msg")
+        },
+    }
+}

@@ -249,9 +249,14 @@ synchronous, so a slow remote server can briefly delay other traffic.
 `GET /providers/proxies`. A group can pull a provider's proxies with
 `use: [provider-name]`; explicit `proxies` and provider members are merged.
 For remote providers `path` is an optional local cache with offline fallback.
-Remote fetches happen during config load and hot reload, so a slow provider can
-delay startup. Periodic refresh, subscription metadata and provider health
-checks are future work.
+Remote fetches happen during config load and hot reload, then are refreshed when
+`interval` in YAML (`interval_s` in JSON) elapses, in seconds; the default is
+3600 and `0` disables periodic refresh. A due refresh invokes the existing hot
+reload path with the current config file, so it rebuilds outbounds, groups,
+rules and DNS tables while keeping the previous config if loading or fetching
+fails; rule-provider due times are preserved. Fetches are synchronous, so a
+slow remote provider can delay startup or briefly pause the event loop.
+Subscription metadata and provider health checks remain future work.
 
 ### Rule semantics
 
@@ -325,6 +330,8 @@ src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
 src/tls_http.blood      blocking HTTPS client for control-plane provider fetches
 src/tls_bridge.blood    per-connection TLS bridge child (--tls-bridge) and spawn helper
+src/rule_refresh.blood  periodic remote rule-provider refresh
+src/provider_refresh.blood periodic remote proxy-provider refresh via hot reload
 src/trojan.blood        SHA-224 + Trojan CONNECT request header codec
 src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
