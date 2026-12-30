@@ -218,6 +218,7 @@ pub struct SsStream {
     pub resp_hdr_recv: bool
     pub dec_payload_len: u64
     pub created_unix: u64
+    pub padding: Vec<u8>
     pub raw_in: std.bytes.Bytes
 }
 
@@ -236,6 +237,7 @@ pub fn SsStream.empty() -> SsStream {
         resp_hdr_recv: false,
         dec_payload_len: 0,
         created_unix: 0,
+        padding: [],
         raw_in: std.bytes.Bytes.new(),
     }
 }
@@ -267,6 +269,7 @@ pub fn SsStream.new(cipher: SsCipher, password: str, salt: Vec<u8>) -> Option<Ss
         resp_hdr_recv: !cipher.is_2022(),
         dec_payload_len: 0,
         created_unix: 0,
+        padding: [],
         raw_in: std.bytes.Bytes.new(),
     })
 }
@@ -275,7 +278,17 @@ pub fn SsStream.create(cipher: SsCipher, password: str) -> Option<SsStream> need
     let klen = cipher.key_len()
     let salt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(klen)?) } catch { std.os.Errno { .. } => .None }
     let .Some(s) = salt else { return .None }
-    SsStream.new(cipher, password, s)
+    let .Some(ss) = SsStream.new(cipher, password, s) else { return .None }
+    if cipher.is_2022() {
+        let pad_opt: Option<Vec<u8>> = try {
+            let b = std.sys.Random.bytes(1)?
+            let plen = b[0].to_u64() % 64
+            .Some(std.sys.Random.bytes(plen)?)
+        } catch { std.os.Errno { .. } => .None }
+        let .Some(pad) = pad_opt else { return .None }
+        ss.padding = pad
+    }
+    .Some(ss)
 }
 
 /// Send the initial Shadowsocks request header + optional initial payload.
@@ -287,11 +300,14 @@ pub fn SsStream.encrypt_initial(mut ss: SsStream, host: str, port: u16, initial_
         out.push_bytes(ss.enc_salt)
         ss.salt_sent = true
 
-        let var_hdr = std.bytes.Bytes.with_capacity(addr.len() + 2 + initial_payload.len())
+        let pad_len = ss.padding.len()
+        let var_hdr = std.bytes.Bytes.with_capacity(addr.len() + 2 + pad_len + initial_payload.len())
         var_hdr.push_bytes(addr)
-        var_hdr.push_u16_be(0u16)
-        let init_take = if initial_payload.len() > SS2022_MAX_CHUNK - addr.len() - 2 {
-            SS2022_MAX_CHUNK - addr.len() - 2
+        var_hdr.push_u16_be(pad_len.to_u16())
+        if pad_len > 0 { var_hdr.push_bytes(ss.padding.view_of()) }
+        let overhead = addr.len() + 2 + pad_len
+        let init_take = if initial_payload.len() > SS2022_MAX_CHUNK - overhead {
+            SS2022_MAX_CHUNK - overhead
         } else {
             initial_payload.len()
         }
@@ -550,6 +566,18 @@ test "shadowsocks target address encoding" {
     assert v4.len() == 7 && v4[0] == 1 && v4[5] == 1 && v4[6] == 187
     let dom = ss_encode_addr("example.com", 80)
     assert dom.len() == 1 + 1 + 11 + 2 && dom[0] == 3 && dom[1] == 11 && dom[13] == 0 && dom[14] == 80
+}
+
+test "shadowsocks 2022 create bills bounded random padding" {
+    let raw_psk: Vec<u8> = []
+    for i in 0..32 { raw_psk.push((i + 1).to_u8()) }
+    let psk = std.enc.base64_str(raw_psk, .Standard)
+    let held = provide { std.sys.Random.Live } { SsStream.create(.Ss2022Aes256Gcm, psk) }
+    let .Some(ss) = held else { assert false; return }
+    assert ss.padding.len() <= 63
+    let wire = std.bytes.Bytes.new()
+    assert ss.encrypt_initial("example.com", 443, std.bytes.of_str("hi"), 1700000000, mut wire)
+    assert wire.len() > 32
 }
 
 pub struct SsUdpAddr {

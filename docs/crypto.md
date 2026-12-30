@@ -79,10 +79,10 @@ so the group set can change without changing the proxy protocol.
 
 ### 5. Traffic analysis
 
-SS2022 has a padding field that the current client sends as zero. TLS and
-proxy framing still leak length/timing. Padding and length hiding are research
-features with compatibility and performance costs; if added, they should be
-opt-in and measured, not silently enabled.
+SS2022 request padding is randomized to 0..63 bytes in `SsStream.create` to
+reduce trivial length signatures. TLS and proxy framing still leak
+length/timing; larger padding and length hiding remain research features with
+compatibility and performance costs and should be measured before enabling.
 
 ## Known gaps
 
