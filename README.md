@@ -79,6 +79,10 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
     and wildcard patterns), ordered domain→upstream rules, multi-upstream
     **failover**, real RR min-TTL caching, per-query timeout and `SERVFAIL` on
     upstream failure.
+  - Upstreams can be plain UDP (`ip:port` or `udp://`), DNS-over-TLS
+    (`tls://host[:port]`, default 853), or DNS-over-HTTPS
+    (`https://host[:port]/path`, default 443 and `/dns-query`) using HTTP/1.1
+    POST with Blood TLS. `dns.ca` supplies a private CA PEM file.
   - **Fake-IP** (`fake_ip`, `fake_ip_range`, `fake_ip_filter`): allocates synthetic
     IPv4 addresses from a configured CIDR (default `198.18.0.1/16`) and reverse-maps
     them back to the original domain before routing and dialing.
@@ -295,18 +299,20 @@ placeholder; supply a real list for production-like use.
 | Field | Meaning |
 |---|---|
 | `listen` / `port` | UDP bind address; a TCP listener is bound on the same address/port. `port: 0` disables the resolver. |
-| `servers` | Default upstreams in `ip:port` form; later entries are used on timeout/failure. |
-| `rules` | Ordered `domain`/`domain_suffix`/`domain_keyword`/`domain_wildcard` → `server` mapping. |
+| `servers` | Default upstreams: `ip:port` / `udp://ip[:port]`, `tls://host[:port]` (DoT, default 853), or `https://host[:port]/path` (DoH, default 443 and `/dns-query`); later entries are used on timeout/failure. |
+| `rules` | Ordered `domain`/`domain_suffix`/`domain_keyword`/`domain_wildcard` → `server` mapping; a rule server may use the same UDP/DoT/DoH forms. |
+| `ca` | Optional PEM CA file for DoT/DoH certificate validation; without it the system trust store is used. |
 | `hosts` | Static A/AAAA answers, with wildcard names (e.g. `*.lan`). |
 | `cache` | Cache successful answers using the response's minimum RR TTL (clamped 5s..1h). SERVFAIL/REFUSED, empty NOERROR and TTL 0 are not cached. |
 | `fake_ip` / `fake_ip_range` / `fake_ip_filter` | Mihomo-style Fake-IP pool (default `198.18.0.1/16`); filtered names bypass the pool. |
 
 Queries are rebuilt (transaction id, one question, RD) before forwarding, and
 the response id is restored before it is sent back. Other query types are
-forwarded unchanged. UDP and RFC 1035 TCP are implemented; DNS-over-TLS/HTTPS
-is not, so point system resolvers at the UDP/TCP listener. Mihomo YAML entries
-using those schemes are kept and rejected at startup instead of being silently
-dropped.
+forwarded unchanged. UDP uses the non-blocking event loop; DoT and DoH are
+blocking exchanges with an explicit `dns_ms` deadline, so an unreachable secure
+upstream can pause other traffic while it times out. DoH uses HTTP/1.1 POST and
+reads `Content-Length` or a close-delimited body; HTTP/2, HTTP/3 and chunked
+transfer encoding are not supported.
 
 ## Architecture
 
@@ -337,6 +343,7 @@ src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
 src/dns_wire.blood      DNS message parse/build/AAAA/cache-id helpers
 src/dns_server.blood    UDP split resolver, Fake-IP pool, cache, timeout
+src/dns_secure.blood    blocking DoT/DoH DNS exchanges over Blood TLS
 src/transparent.blood   original destination, peer address, IP_TRANSPARENT
 src/net_io.blood        non-blocking read/write/flush/watch helpers
 src/route.blood         outbound/kind/destination types
@@ -422,6 +429,9 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - Direct outbound dials resolve names with blocking `std.sys.Dns`, so one slow
   lookup can pause the single event loop. Proxied domains avoid this by
   delegating resolution to the upstream.
+- Secure DNS upstreams (DoT/DoH) are synchronous and block the event loop for
+  up to `timeouts.dns_ms`; UDP upstreams remain non-blocking. There is no DoQ
+  (DNS-over-QUIC), per-rule CA, or DoH GET support yet.
 - `log_level` controls stderr output; every entry is also kept in a bounded
   in-memory ring for `/logs` (REST and WS, with `?level=`). `/stats` remains the
   live counter view.

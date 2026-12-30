@@ -531,6 +531,8 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                         cfg.dns.fake_ip_range = v
                     } else if k == "cache" {
                         cfg.dns.cache = ascii_lower(v) != "false"
+                    } else if k == "ca" {
+                        cfg.dns.ca = v
                     } else if k == "nameserver" || k == "default-nameserver" {
                         if kv.1.starts_with("[") {
                             for s in parse_flow_list(kv.1) {
@@ -629,6 +631,7 @@ dns:
   nameserver:
     - 223.5.5.5
     - 1.1.1.1:53
+  ca: ./dns-ca.pem
 
 hosts:
   router.lan: 192.168.1.1
@@ -664,6 +667,7 @@ rules:
     assert cfg.rules.len() == 3 && cfg.rules[2].outbound == "Proxy"
     assert cfg.dns.port == 5354 && cfg.dns.fake_ip == true
     assert cfg.dns.servers.len() == 2 && cfg.dns.servers[0] == "223.5.5.5:53"
+    assert cfg.dns.ca == "./dns-ca.pem"
 }
 
 test "parse YAML vless with flow and block ws-opts" {

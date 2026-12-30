@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Blocking DoT/DoH exchange over Blood TLS. This runs on the DNS caller's
+/// thread with an explicit deadline; it is not used for data-plane sessions.
+pub fn query_secure_dns(up: DnsUpstream, query: Vec<u8>, ca_path: str, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
+    let (host, port, path, is_https) = match up {
+        .Tls { host, port } => (host.clone(), port, "".clone(), false),
+        .Https { host, port, path } => (host.clone(), port, path.clone(), true),
+        .Udp { addr: _ } => return .None,
+    }
+    let lim = if timeout_ms == 0 { 3000 } else { timeout_ms }
+    let .Some(addr) = resolve_addr(host, port, mut Map.new()) else { return .None }
+    let ts = std.os.Timespec { sec: (lim / 1000).to_i64(), nsec: ((lim % 1000) * 1_000_000).to_i64() }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(ts))?) } catch { _ => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let raw = std.os.into_raw(move fd)
+    if !set_nonblocking_raw(raw) {
+        close_raw(raw)
+        return .None
+    }
+    let roots_opt: Option<tls.TrustStore> = if ca_path.len() > 0 {
+        let pem_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(ca_path)?) } catch { _ => .None }
+        let .Some(pem) = pem_opt else { close_raw(raw); return .None }
+        try { .Some(tls.TrustStore.from_pem(pem.view_of())?) } catch { _ => .None }
+    } else {
+        try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+    }
+    let .Some(roots) = roots_opt else { close_raw(raw); return .None }
+    let seed_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { _ => .None }
+    let .Some(raw_seed) = seed_opt else { close_raw(raw); return .None }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = raw_seed[i] }
+    let name = if parse_ip(host) is .Some(ip) {
+        match ip {
+            .V4(v4) => tls.ServerName.Ip4 { addr: v4.bits() },
+            .V6(v6) => {
+                let oct = v6.octets()
+                tls.ServerName.Ip6 { hi: std.bytes.load_u64_be(oct, 0), lo: std.bytes.load_u64_be(oct, 8) }
+            },
+        }
+    } else {
+        tls.ServerName.Dns { name: ascii_lower(host) }
+    }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: [] }
+    let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(poll) = poll_opt else { close_raw(raw); return .None }
+    let started = now_ms()
+    let deadline_ms = started + lim
+    let hs = tls.io.Handshake.client(cfg, std.os.from_raw(raw), seed, std.sys.Clock.wall(), started, lim)
+    let opened: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs) {
+        let drive_opt: Option<tls.io.Drive> = try { .Some(cur.drive(now_ms())?) } catch { _ => .None }
+        let .Some(drive) = drive_opt else { break .None }
+        match drive {
+            .Open { stream } => break .Some(stream),
+            .Waiting { hs: next } => {
+                if now_ms() >= deadline_ms { next.close(); break .None }
+                let interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if !poll_one(mut poll, raw, interest, 100_000_000) {
+                    next.close()
+                    break .None
+                }
+                continue(next)
+            },
+        }
+    }
+    let .Some(stream) = opened else {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .None
+    }
+    let result = if is_https {
+        doh_exchange(move stream, mut poll, raw, host, port, path, query, deadline_ms)
+    } else {
+        dot_exchange(move stream, mut poll, raw, query, deadline_ms)
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn poll_one(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    unwatch(mut poll, fd)
+    if !watch(mut poll, fd, 1u64, interest) {
+        return false
+    }
+    let ready = Vec.with_capacity(1)
+    let ok = try {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?
+        true
+    } catch { _ => false }
+    ok
+}
+
+priv fn copy_bytes(raw: [u8], from: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..(from + count) {
+        out.push(raw[i])
+    }
+    out
+}
+
+priv fn valid_dns_reply(move reply: Vec<u8>, query: [u8]) -> Option<Vec<u8>> {
+    if reply.len() < 12 || query.len() < 2 {
+        return .None
+    }
+    if reply[0] != query[0] || reply[1] != query[1] {
+        return .None
+    }
+    .Some(reply)
+}
+
+priv fn tls_write_all(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, data: [u8], deadline_ms: u64) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = stream, off: u64 = 0) {
+        if off >= data.len() {
+            match cur.flush() {
+                .Done => return (cur, true),
+                .Pending => {
+                    if now_ms() >= deadline_ms { return (cur, false) }
+                    if !poll_one(mut poll, fd, std.sys.Interest.of(.Writable), 100_000_000) {
+                        return (cur, false)
+                    }
+                    continue(cur, off)
+                },
+                .Failed { error: _ } => return (cur, false),
+            }
+        }
+        let (next, flow) = cur.write(data[off..])
+        match flow {
+            .Moved { n } => continue(next, off + n),
+            .Blocked => {
+                let flushed = next.flush()
+                if flushed is .Failed { return (next, false) }
+                if now_ms() >= deadline_ms { return (next, false) }
+                if !poll_one(mut poll, fd, std.sys.Interest.of(.Writable), 100_000_000) {
+                    return (next, false)
+                }
+                continue(next, off)
+            },
+            _ => return (next, false),
+        }
+    }
+}
+
+priv fn tls_pull(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, mut buf: std.bytes.Bytes, deadline_ms: u64) -> (tls.io.Stream, u8) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = stream) {
+        let (next, flow) = cur.read(mut buf)
+        match flow {
+            .Moved { n: _ } => return (next, 0),
+            .Ended => return (next, 1),
+            .Failed { error: _ } => return (next, 2),
+            .Blocked => {
+                if now_ms() >= deadline_ms { return (next, 2) }
+                let interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if !poll_one(mut poll, fd, interest, 100_000_000) {
+                    return (next, 2)
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn dot_exchange(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, query: Vec<u8>, deadline_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if query.len() == 0 || query.len() > 65535 {
+        stream.close()
+        return .None
+    }
+    let wire = std.bytes.Bytes.with_capacity(2 + query.len())
+    wire.push_u16_be(query.len().to_u16())
+    wire.push_bytes(query.view_of())
+    let (s1, sent) = tls_write_all(move stream, mut poll, fd, wire.view_of(), deadline_ms)
+    if !sent {
+        s1.close()
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let (s2, out) = loop (cur: tls.io.Stream = s1, buf = buf, need: u64 = 0) {
+        if need > 0 && buf.len() >= 2 + need {
+            let body = copy_bytes(buf.view_of(), 2, need)
+            break (cur, valid_dns_reply(body, query.view_of()))
+        }
+        let (next, code) = tls_pull(move cur, mut poll, fd, mut buf, deadline_ms)
+        if code == 2 {
+            break (next, .None)
+        }
+        let next_need = if need == 0 && buf.len() >= 2 {
+            (buf.byte(0).to_u64() << 8) | buf.byte(1).to_u64()
+        } else {
+            need
+        }
+        if next_need > 0 && buf.len() >= 2 + next_need {
+            let body = copy_bytes(buf.view_of(), 2, next_need)
+            break (next, valid_dns_reply(body, query.view_of()))
+        }
+        if code == 1 {
+            break (next, .None)
+        }
+        continue(next, buf, next_need)
+    }
+    s2.close()
+    out
+}
+
+priv enum HttpDnsStep {
+    NeedMore
+    Done { body: Vec<u8> }
+    Bad
+}
+
+priv fn parse_doh(raw: [u8], final: bool) -> HttpDnsStep {
+    let .Some(end) = header_end(raw) else { return .NeedMore }
+    let head = bytes_text(raw[0..end])
+    let lines = head.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad
+    }
+    let status = lines[0]
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return .Bad
+    }
+    let content_len: i64 = -1
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if starts_with_ignore_ascii(line, "content-length:") {
+            let v = line[15..].trim()
+            content_len = (std.num.parse_u64(v) ?? 0).to_i64()
+        }
+    }
+    if content_len >= 0 {
+        let need = end + content_len.to_u64()
+        if raw.len() < need {
+            if final {
+                return .Bad
+            }
+            return .NeedMore
+        }
+        return .Done { body: copy_bytes(raw, end, content_len.to_u64()) }
+    }
+    if final {
+        return .Done { body: copy_bytes(raw, end, raw.len() - end) }
+    }
+    .NeedMore
+}
+
+priv fn doh_exchange(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, host: str, port: u16, path: str, query: Vec<u8>, deadline_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let actual_path = if path.len() == 0 { "/dns-query" } else { path.clone() }
+    let host_hdr = if port == 443 { host.clone() } else { "${host}:${port}" }
+    let req = std.bytes.Bytes.with_capacity(query.len() + 256)
+    req.push_str("POST ${actual_path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: vein/0.3\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n")
+    req.push_bytes(query.view_of())
+    let (s1, sent) = tls_write_all(move stream, mut poll, fd, req.view_of(), deadline_ms)
+    if !sent {
+        s1.close()
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let (s2, out) = loop (cur: tls.io.Stream = s1, buf = buf) {
+        match parse_doh(buf.view_of(), false) {
+            .Done { body } => break (cur, valid_dns_reply(body, query.view_of())),
+            .Bad => break (cur, .None),
+            .NeedMore => {
+                let (next, code) = tls_pull(move cur, mut poll, fd, mut buf, deadline_ms)
+                if code == 2 {
+                    break (next, .None)
+                }
+                if code == 1 {
+                    let out = match parse_doh(buf.view_of(), true) {
+                        .Done { body } => valid_dns_reply(body, query.view_of()),
+                        _ => Option<Vec<u8>>.None,
+                    }
+                    break (next, out)
+                }
+                continue(next, buf)
+            },
+        }
+    }
+    s2.close()
+    out
+}

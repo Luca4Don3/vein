@@ -667,10 +667,10 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
     }
     let new_splits: Vec<DnsSplit> = []
     for r in new_cfg.dns.rules {
-        if parse_hostport(r.server) is .Some(addr) {
+        if parse_dns_upstream(r.server) is .Some(up) {
             let k = ascii_lower(r.kind.trim().replace("-", "_"))
             let rk = if k == "domain" { RuleKind.Domain } else if k == "domain_keyword" { RuleKind.DomainKeyword } else if k == "domain_wildcard" { RuleKind.DomainWildcard } else { RuleKind.DomainSuffix }
-            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: addr })
+            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: up })
         }
     }
     let new_hosts: Map<str, str> = Map.new()
@@ -679,16 +679,17 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
             new_hosts.insert(ascii_lower(hk.trim()), hv.trim().clone())
         }
     }
-    let new_servers: Vec<std.sys.SocketAddr> = []
+    let new_servers: Vec<DnsUpstream> = []
     for s in new_cfg.dns.servers {
-        if parse_hostport(s) is .Some(addr) {
-            new_servers.push(addr)
+        if parse_dns_upstream(s) is .Some(up) {
+            new_servers.push(up)
         }
     }
     srv.dns.fake_ip = new_fake_ip
     srv.dns.splits = new_splits
     srv.dns.hosts = new_hosts
     srv.dns.servers = new_servers
+    srv.dns.ca = new_cfg.dns.ca.clone()
     srv.dns.cache_enabled = new_cfg.dns.cache
     srv.dns.timeout_ms = new_cfg.timeouts.dns_ms
     srv.dns.flush_cache()

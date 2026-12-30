@@ -83,6 +83,7 @@ pub struct DnsCfg {
     pub rules: Vec<DnsRuleCfg> = []
     pub hosts: Map<str, str> = Map.new()
     pub cache: bool = true
+    pub ca: str = ""
     pub fake_ip: bool = false
     pub fake_ip_range: str = "198.18.0.1/16"
     pub fake_ip_filter: Vec<str> = []

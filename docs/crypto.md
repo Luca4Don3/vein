@@ -27,7 +27,7 @@ runtime/library.
 | Shadowsocks AEAD-1 | EVP_BytesToKey(MD5) + HKDF-SHA1 | legacy compatibility only |
 | Trojan auth | hex(SHA-224(password)) | protocol compatibility; security comes from TLS |
 | VLESS v0 | no encryption | **plaintext unless carried inside TLS** |
-| TLS | Blood TLS 1.3 via per-connection bridge child, X25519/P-256 only | early, unaudited, no hybrid PQ |
+| TLS | Blood TLS 1.3 via per-connection bridge child (proxy outbounds) or blocking DoT/DoH DNS client, X25519/P-256 only | early, unaudited, no hybrid PQ |
 | AEAD | AES-GCM / ChaCha20-Poly1305 | standard, nonce discipline matters |
 | Random | `std.sys.Random` | treated as a CSPRNG; failures must fail closed |
 
@@ -97,6 +97,8 @@ compatibility and performance costs and should be measured before enabling.
   only perform a plain TCP connect and do not verify TLS or the proxy protocol.
 - TLS certificate pinning / skipping verification are not supported; the bridge
   verifies certificates via the system trust store or an explicit `ca` PEM.
+- DoT/DoH DNS exchanges run synchronously on the DNS path with a deadline; they
+  support HTTP/1.1 POST only and use the same Blood TLS trust configuration.
 - No hybrid post-quantum group, no TLS pinning/REALITY, no mux.
 - No SS server, so no server-side replay cache.
 - Config secret zeroization and core-dump protection are incomplete.
