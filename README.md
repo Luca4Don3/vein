@@ -231,7 +231,11 @@ optional `strategy` (`round-robin` or `consistent-hashing`) and
 (`type: http`/`https`, `url`, optional `ca`). For remote providers an optional
 `path` is a local cache written after a successful fetch and used as a fallback
 when the next fetch fails. Remote providers are fetched during config load and
-hot reload; periodic refresh is not implemented yet.
+hot reload, then refreshed on the scheduler interval `interval` in YAML
+(`interval_s` in JSON), in seconds; the default is 3600 and `0` disables
+periodic refresh. Refreshes run on the engine loop, keep the previous rules when
+fetching or parsing fails, and log a warning. Cache writes and fetches are
+synchronous, so a slow remote server can briefly delay other traffic.
 
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at

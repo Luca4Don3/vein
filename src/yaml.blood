@@ -450,7 +450,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                             path: unquote_yaml(m.get_cloned("path") ?? ""),
                             url: unquote_yaml(m.get_cloned("url") ?? ""),
                             ca: unquote_yaml(m.get_cloned("ca") ?? ""),
-                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0,
+                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "3600")) ?? 3600,
                         })
                         cur_prov_name = ""
                     } else {
@@ -481,7 +481,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                             type: unquote_yaml(m.get_cloned("type") ?? "file"),
                             url: unquote_yaml(m.get_cloned("url") ?? ""),
                             ca: unquote_yaml(m.get_cloned("ca") ?? ""),
-                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "0")) ?? 0,
+                            interval_s: std.num.parse_u64(unquote_yaml(m.get_cloned("interval") ?? "3600")) ?? 3600,
                         })
                         cur_prov_name = ""
                     } else {

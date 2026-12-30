@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Refresh remote rule providers whose configured interval is due.
+pub fn refresh_rule_providers(mut srv: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let now = now_ms()
+    let names: Vec<str> = []
+    for name in srv.cfg.rule_providers.keys_view() {
+        names.push(name.clone())
+    }
+    for name in names {
+        let .Some(pcfg) = srv.cfg.rule_providers.get_cloned(name) else { continue }
+        let kind = ascii_lower(pcfg.type.trim())
+        if pcfg.interval_s == 0 || (kind != "http" && kind != "https") {
+            continue
+        }
+        let key = ascii_lower(name)
+        let due = srv.rule_provider_due.get_cloned(key) ?? 0
+        if now < due {
+            continue
+        }
+        srv.rule_provider_due.insert(key.clone(), now + pcfg.interval_s * 1000)
+        let .Some(text) = fetch_text_cached(pcfg.url, pcfg.ca, pcfg.path.trim()) else {
+            srv.logger.log(.Warning, "rule provider $name: refresh failed")
+            continue
+        }
+        let parsed: Option<RuleProviderData> = try {
+            .Some(parse_rule_provider(pcfg.behavior, text, srv.raw_geo)?)
+        } catch {
+            ConfigError { msg } => {
+                srv.logger.log(.Warning, "rule provider $name: $msg")
+                .None
+            },
+        }
+        if parsed is .Some(data) {
+            srv.rules.providers.insert(key, data)
+            srv.logger.log(.Info, "rule provider $name: refreshed")
+        }
+    }
+}

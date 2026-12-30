@@ -645,6 +645,7 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
     }
     let geo = tables.0
     let providers = tables.1
+    let raw_geo = geo.clone()
     let new_rules = try { build_rules_with_providers(new_cfg.rules, move geo, move providers, "direct")? } catch {
         ConfigError { msg } => return .Err(msg),
     }
@@ -693,6 +694,8 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
     srv.dns.flush_cache()
     srv.resolve_cache.clear()
     srv.rules = new_rules
+    srv.raw_geo = raw_geo
+    srv.rule_provider_due = rule_provider_schedule(new_cfg, now_ms())
     srv.outbounds = new_outs
     srv.pm = new_pm
     srv.probes.interval_ms = new_cfg.timeouts.probe_interval_ms

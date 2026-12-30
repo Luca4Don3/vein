@@ -388,6 +388,27 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, RuleP
     (geo, providers)
 }
 
+/// Initial due time for periodic remote rule-provider refreshes.
+pub fn rule_provider_schedule(cfg: Config, now: u64) -> Map<str, u64> {
+    let due: Map<str, u64> = Map.new()
+    for name in cfg.rule_providers.keys_view() {
+        if cfg.rule_providers.get_view(name) is .Some(p) && p.interval_s > 0 {
+            due.insert(ascii_lower(name), now + p.interval_s * 1000)
+        }
+    }
+    due
+}
+
+test "remote rule provider schedule uses interval and skips zero" {
+    let cfg = Config {}
+    cfg.rule_providers.insert("Remote", RuleProviderCfg { interval_s: 5 })
+    cfg.rule_providers.insert("Off", RuleProviderCfg { interval_s: 0 })
+    let due = rule_provider_schedule(cfg, 1000)
+    let .Some(t) = due.get_cloned("remote") else { assert false; return }
+    assert t == 6000
+    assert !due.contains("off")
+}
+
 test "minimal config defaults" {
     let cfg = std.json.decode<Config>("{}") ?? Config {}
     assert cfg.inbounds.len() == 0
