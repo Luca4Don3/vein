@@ -411,10 +411,11 @@ pub struct MatchContext {
     pub process_name: str = ""
 }
 
-/// Rules plus GEOIP and rule-provider tables, evaluated in order.
+/// Rules plus GEOIP, MMDB, GEOSITE, and rule-provider tables, evaluated in order.
 pub struct RuleSet {
     pub rules: Vec<Rule>
     pub geo: Map<str, IpSet>
+    pub mmdbs: Vec<Mmdb>
     pub geosites: Map<str, GeoSiteTable>
     pub providers: Map<str, RuleProviderData>
     pub fallback: str
@@ -492,10 +493,17 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .SrcIpCidr => if ctx.src_ip is .Some(ip) { r.cidr.contains(ip) } else { false },
         .GeoIp => {
             if ctx.dest_ip is .Some(ip) {
-                if rs.geo.get_view(r.value) is .Some(set) {
-                    set.contains(ip)
+                if rs.geo.get_view(r.value) is .Some(set) && set.contains(ip) {
+                    true
                 } else {
-                    false
+                    let hit = false
+                    for db in rs.mmdbs {
+                        if db.lookup_country(ip) is .Some(cc) && cc == r.value {
+                            hit = true
+                            break
+                        }
+                    }
+                    hit
                 }
             } else {
                 false
@@ -620,7 +628,7 @@ priv fn logical_kind(norm: str) -> RuleKind {
     }
 }
 
-priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Vec<Rule> fails { ConfigError } {
+priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, has_mmdb: bool, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Vec<Rule> fails { ConfigError } {
     if depth > 8 {
         fail ConfigError { msg: "logical rule nesting is too deep" }
     }
@@ -631,7 +639,7 @@ priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, geosites: M
     let out: Vec<Rule> = []
     for part in parts {
         let child = strip_outer_parens(part) ?? part.clone()
-        out.push(parse_rule_expr(child, geo, geosites, providers, depth + 1)?)
+        out.push(parse_rule_expr(child, geo, has_mmdb, geosites, providers, depth + 1)?)
     }
     if out.len() == 0 {
         fail ConfigError { msg: "logical rule has no children: $value" }
@@ -639,7 +647,7 @@ priv fn parse_logical_children(value: str, geo: Map<str, Vec<Cidr>>, geosites: M
     out
 }
 
-priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Rule fails { ConfigError } {
+priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, has_mmdb: bool, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, depth: u64) -> Rule fails { ConfigError } {
     if depth > 8 {
         fail ConfigError { msg: "rule expression nesting is too deep" }
     }
@@ -652,7 +660,7 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, 
     let value = inner[(comma + 1)..].trim().clone()
     let norm = ascii_lower(kind.trim().replace("-", "_"))
     if norm == "and" || norm == "or" || norm == "not" {
-        let children = parse_logical_children(value.clone(), geo, geosites, providers, depth + 1)?
+        let children = parse_logical_children(value.clone(), geo, has_mmdb, geosites, providers, depth + 1)?
         Rule {
             kind: logical_kind(norm),
             value: value,
@@ -667,11 +675,11 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, 
             geosite_attrs: [],
         }
     } else {
-        compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, geosites, providers, true, depth + 1)?
+        compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, has_mmdb, geosites, providers, true, depth + 1)?
     }
 }
 
-priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, allow_ruleset: bool, depth: u64) -> Rule fails { ConfigError } {
+priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, has_mmdb: bool, geosites: Map<str, GeoSiteTable>, providers: Map<str, RuleProviderData>, allow_ruleset: bool, depth: u64) -> Rule fails { ConfigError } {
     let norm = ascii_lower(src.kind.trim().replace("-", "_"))
     let value = ascii_lower(src.value.trim())
     let r = Rule {
@@ -708,7 +716,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
         r.cidr = try { parse_cidr(value)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad SRC-IP-CIDR: $value" } }
     } else if norm == "geoip" {
         r.kind = .GeoIp
-        if !geo.contains(value) {
+        if !geo.contains(value) && !has_mmdb {
             fail ConfigError { msg: "GEOIP table not loaded: $value" }
         }
     } else if norm == "geosite" {
@@ -756,7 +764,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
         }
     } else if norm == "and" || norm == "or" || norm == "not" {
         r.kind = logical_kind(norm)
-        r.children = parse_logical_children(value.clone(), geo, geosites, providers, depth)?
+        r.children = parse_logical_children(value.clone(), geo, has_mmdb, geosites, providers, depth)?
     } else if norm == "match" {
         r.kind = .CatchAll
     } else {
@@ -808,7 +816,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
                 outbound: "",
                 no_resolve: parts.len() >= 3 && ascii_lower(parts[2].trim()) == "no-resolve",
             }
-            rules.push(compile_one_rule(src, geo, Map.new(), empty_prov, false, 0)?)
+            rules.push(compile_one_rule(src, geo, false, Map.new(), empty_prov, false, 0)?)
         }
         RuleProviderData { behavior: "classical", domains: [], ip_set: IpSet.empty(), rules: rules }
     } else {
@@ -828,12 +836,13 @@ priv fn rule_uses_process(r: Rule) -> bool {
     false
 }
 
-/// Compile JSON rule sources into the matcher used by the hot path.
-pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
+/// Compile JSON rule sources with GEOIP, MMDB, GEOSITE, and rule providers.
+pub fn build_rules_full(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move mmdbs: Vec<Mmdb>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
+    let has_mmdb = mmdbs.len() > 0
     let rules: Vec<Rule> = []
     let has_proc = false
     for src in sources {
-        let compiled = compile_one_rule(src, geo, geosites, providers, true, 0)?
+        let compiled = compile_one_rule(src, geo, has_mmdb, geosites, providers, true, 0)?
         if rule_uses_process(compiled) {
             has_proc = true
         }
@@ -858,7 +867,12 @@ pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, V
             geo_sets.insert(tag.clone(), IpSet.from_cidrs(copy))
         }
     }
-    RuleSet { rules: rules, geo: geo_sets, geosites: geosites, providers: providers, fallback: fallback.clone(), has_process_rules: has_proc }
+    RuleSet { rules: rules, geo: geo_sets, mmdbs: mmdbs, geosites: geosites, providers: providers, fallback: fallback.clone(), has_process_rules: has_proc }
+}
+
+/// Compile JSON rule sources into the matcher used by the hot path.
+pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
+    build_rules_full(sources, move geo, move [], move geosites, move providers, fallback)?
 }
 
 test "PROCESS-NAME rules match case-insensitively and track lazy lookup flag" {

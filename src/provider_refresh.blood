@@ -2,7 +2,7 @@
 namespace vein
 
 /// Refresh remote proxy providers by running the existing hot-reload path when due.
-pub fn refresh_proxy_providers(mut srv: Server) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+pub fn refresh_proxy_providers(mut srv: Server) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc } {
     let now = now_ms()
     let due_names: Vec<str> = []
     for name in srv.cfg.proxy_providers.keys_view() {

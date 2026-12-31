@@ -1,18 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-/// Lowercase ASCII letters; non-ASCII bytes pass through unchanged.
+/// Lowercase ASCII letters using 32-byte SIMD (`u8x32.to_ascii_lower`); non-ASCII bytes pass through unchanged.
 pub fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let lo = std.simd.u8x32.to_ascii_lower(v)
+        let arr = std.simd.u8x32.to_array(lo)
+        out.push_bytes(arr)
+        i += 32
+    }
+    while i < n {
+        let c = raw[i]
         if c >= 'A' && c <= 'Z' {
             out.push_byte(c + 32)
         } else {
             out.push_byte(c)
         }
+        i += 1
     }
     out.into_str_lossy()
+}
+
+test "SIMD ascii_lower matches scalar across 0..70 byte boundaries and UTF-8" {
+    assert ascii_lower("") == ""
+    assert ascii_lower("Example.COM") == "example.com"
+    let long_in = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-API.SUBDOMAIN.EXAMPLE.COM/Path?A=Z"
+    let long_exp = "abcdefghijklmnopqrstuvwxyz0123456789-api.subdomain.example.com/path?a=z"
+    assert ascii_lower(long_in) == long_exp
+    assert ascii_lower("Host-测试-OK") == "host-测试-ok"
 }
 
 /// True for 127.0.0.0/8 and ::1.

@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Zero-allocation, zero-copy hot-path guard for IPv4/IPv6 IpSet lookup.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_ipset_contains(set: IpSet, ip: std.sys.IpAddr) -> bool {
+    set.contains(ip)
+}
+
+/// Zero-allocation, zero-copy hot-path guard for domain suffix & wildcard matching.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_domain_match(host: str, suffix: str, pat: str) -> bool {
+    suffix_match(host, suffix) && wildcard_match(host, pat)
+}
+
+/// Zero-allocation, zero-copy hot-path guard for HTTP header boundary scanning.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_header_end(buf: [u8]) -> Option<u64> {
+    header_end(buf)
+}
+
+test "@budget enforces zero heap allocs and zero buffer copies on hot paths" {
+    let cidrs: Vec<Cidr> = []
+    for i in 1..128 {
+        let hi = (i << 24) | (10u64 << 16)
+        cidrs.push(Cidr { v6: false, bits: 16, hi: hi, lo: 0 })
+    }
+    let set = IpSet.from_cidrs(cidrs)
+    let hit = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([64, 10, 5, 9]))
+    let miss = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([200, 1, 2, 3]))
+    assert budget_ipset_contains(set, hit)
+    assert !budget_ipset_contains(set, miss)
+
+    assert budget_domain_match("api.v2.example.com", "example.com", "+.example.com")
+    assert !budget_domain_match("notexample.com", "example.com", "+.example.com")
+
+    let req = std.bytes.of_str("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    let .Some(end) = budget_header_end(req) else { assert false; return }
+    assert end == req.len()
+}
+
+pub fn bench_ipset_lookup(mut b: std.perf.Bencher) -> u64 {
+    let cidrs: Vec<Cidr> = []
+    for i in 1..255 {
+        let hi = (i << 24) | (10u64 << 16)
+        cidrs.push(Cidr { v6: false, bits: 16, hi: hi, lo: 0 })
+    }
+    let set = IpSet.from_cidrs(cidrs)
+    let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([128, 10, 42, 7]))
+    let hits: u64 = 0
+    while b.step() {
+        if set.contains(ip) {
+            hits = hits.wrapping_add(1)
+        }
+    }
+    hits
+}
+
+pub fn bench_wildcard_match(mut b: std.perf.Bencher) -> u64 {
+    let hits: u64 = 0
+    while b.step() {
+        if wildcard_match("cdn.eu-west.example.com", "*.eu-west.example.com") {
+            hits = hits.wrapping_add(1)
+        }
+    }
+    hits
+}
+
+pub fn bench_dns_parse(mut b: std.perf.Bencher) -> u64 {
+    let q = build_query(0x1234, "www.example.com", 1) ?? []
+    let acc: u64 = 0
+    while b.step() {
+        if parse_query(q.view_of()) is .Some(parsed) {
+            acc = acc.wrapping_add(parsed.id.to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_hchacha20(mut b: std.perf.Bencher) -> u64 {
+    let key = [0x42u8; 32]
+    let nonce = [0x11u8; 16]
+    let acc: u64 = 0
+    while b.step() {
+        if hchacha20(key, nonce) is .Some(sub) {
+            acc = acc.wrapping_add(sub[0].to_u64())
+        }
+    }
+    acc
+}

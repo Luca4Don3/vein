@@ -35,12 +35,47 @@ priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+/// Locate the end of an HTTP header block (`\r\n\r\n`), accelerated with 32-byte SIMD.
 pub fn header_end(buf: [u8]) -> Option<u64> {
-    if find_bytes(buf, [13, 10, 13, 10], 0) is .Some(at) {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    let cr_vec = std.simd.u8x32.splat(13u8)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load_slice(buf, i)
+        let m = std.simd.boolx32.bitmask(v == cr_vec)
+        while m != 0u32 {
+            let bit = std.u32.trailing_zeros(m).to_u64()
+            let at = i + bit
+            if at + 3 < n && buf[at + 1] == 10u8 && buf[at + 2] == 13u8 && buf[at + 3] == 10u8 {
+                return .Some(at + 4)
+            }
+            m = m & (m - 1u32)
+        }
+        i += 32
+    }
+    if find_bytes(buf, [13, 10, 13, 10], i) is .Some(at) {
         .Some(at + 4)
     } else {
         .None
     }
+}
+
+test "SIMD header_end handles straddling 32-byte lane boundaries" {
+    for pad_len in 0..70 {
+        let buf = std.bytes.Bytes.with_capacity(pad_len + 8)
+        for _ in 0..pad_len {
+            buf.push_byte('X')
+        }
+        buf.push_str("\r\n\r\nbody")
+        let .Some(end) = header_end(buf.view_of()) else { assert false; return }
+        assert end == pad_len + 4
+    }
+    let none_buf = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 { none_buf.push_byte('A') }
+    assert header_end(none_buf.view_of()) is .None
 }
 
 /// Split `host:port`, `[v6]:port`, or a bare host.
