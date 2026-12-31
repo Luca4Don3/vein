@@ -4,9 +4,10 @@ namespace vein
 /// Blocking DoT/DoH exchange over Blood TLS. This runs on the DNS caller's
 /// thread with an explicit deadline; it is not used for data-plane sessions.
 pub fn query_secure_dns(up: DnsUpstream, query: Vec<u8>, ca_path: str, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
-    let (host, port, path, is_https) = match up {
-        .Tls { host, port } => (host.clone(), port, "".clone(), false),
-        .Https { host, port, path } => (host.clone(), port, path.clone(), true),
+    let (host, port, path, mode) = match up {
+        .Tls { host, port } => (host.clone(), port, "".clone(), 0u8),
+        .Https { host, port, path } => (host.clone(), port, path.clone(), 1u8),
+        .HttpsGet { host, port, path } => (host.clone(), port, path.clone(), 2u8),
         .Udp { addr: _ } => return .None,
     }
     let lim = if timeout_ms == 0 { 3000 } else { timeout_ms }
@@ -72,8 +73,10 @@ pub fn query_secure_dns(up: DnsUpstream, query: Vec<u8>, ca_path: str, timeout_m
         std.sys.Poll.close(mut poll) ?? ()
         return .None
     }
-    let result = if is_https {
-        doh_exchange(move stream, mut poll, raw, host, port, path, query, deadline_ms)
+    let result = if mode == 1u8 {
+        doh_exchange(move stream, mut poll, raw, host, port, path, query, false, deadline_ms)
+    } else if mode == 2u8 {
+        doh_exchange(move stream, mut poll, raw, host, port, path, query, true, deadline_ms)
     } else {
         dot_exchange(move stream, mut poll, raw, query, deadline_ms)
     }
@@ -249,12 +252,45 @@ priv fn parse_doh(raw: [u8], final: bool) -> HttpDnsStep {
     .NeedMore
 }
 
-priv fn doh_exchange(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, host: str, port: u16, path: str, query: Vec<u8>, deadline_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// RFC 4648 base64url encoding without `=` padding (for RFC 8484 DoH GET `?dns=`).
+pub fn dns_base64url_nopad(data: [u8]) -> str {
+    let std_b64 = std.enc.base64_str(data, .Standard)
+    let out = std.bytes.Bytes.with_capacity(std_b64.len())
+    for i in 0..std_b64.len() {
+        let c = std_b64.byte(i)
+        if c == '+' {
+            out.push_byte('-')
+        } else if c == '/' {
+            out.push_byte('_')
+        } else if c != '=' {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Build an RFC 8484 DoH GET request (`GET /dns-query?dns=<base64url>`).
+pub fn build_doh_get_request(host: str, port: u16, path: str, query: [u8]) -> Vec<u8> {
     let actual_path = if path.len() == 0 { "/dns-query" } else { path.clone() }
+    let sep = if actual_path.contains("?") { "&" } else { "?" }
+    let encoded = dns_base64url_nopad(query)
     let host_hdr = if port == 443 { host.clone() } else { "${host}:${port}" }
-    let req = std.bytes.Bytes.with_capacity(query.len() + 256)
-    req.push_str("POST ${actual_path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: vein/0.3\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n")
-    req.push_bytes(query.view_of())
+    let req = "GET ${actual_path}${sep}dns=${encoded} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: vein/0.3\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n"
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(req))
+    out
+}
+
+priv fn doh_exchange(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i32, host: str, port: u16, path: str, query: Vec<u8>, use_get: bool, deadline_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(query.len() * 2 + 256)
+    if use_get {
+        req.push_bytes(build_doh_get_request(host, port, path, query.view_of()))
+    } else {
+        let actual_path = if path.len() == 0 { "/dns-query" } else { path.clone() }
+        let host_hdr = if port == 443 { host.clone() } else { "${host}:${port}" }
+        req.push_str("POST ${actual_path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: vein/0.3\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n")
+        req.push_bytes(query.view_of())
+    }
     let (s1, sent) = tls_write_all(move stream, mut poll, fd, req.view_of(), deadline_ms)
     if !sent {
         s1.close()
@@ -283,4 +319,16 @@ priv fn doh_exchange(move stream: tls.io.Stream, mut poll: std.sys.Poller, fd: i
     }
     s2.close()
     out
+}
+
+test "dns_base64url_nopad and DoH GET request encoding" {
+    assert dns_base64url_nopad([0xfb, 0xff, 0xfe]) == "-__-"
+    assert dns_base64url_nopad([0x00, 0x01]) == "AAE"
+    let req = bytes_text(build_doh_get_request("dns.google", 443, "/dns-query", [0x00, 0x01]))
+    assert req.starts_with("GET /dns-query?dns=AAE HTTP/1.1\r\n")
+    assert req.contains("Host: dns.google\r\n")
+    assert req.contains("Accept: application/dns-message\r\n")
+    let req2 = bytes_text(build_doh_get_request("dns.example", 8443, "/dns-query?edns=1", [0x00, 0x01]))
+    assert req2.starts_with("GET /dns-query?edns=1&dns=AAE HTTP/1.1\r\n")
+    assert req2.contains("Host: dns.example:8443\r\n")
 }

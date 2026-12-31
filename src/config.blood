@@ -72,6 +72,7 @@ pub struct DnsRuleCfg {
     pub kind: str = "domain_suffix"
     pub value: str = ""
     pub server: str = ""
+    pub ca: str = ""
 }
 
 /// The built-in DNS forwarder and split resolver.

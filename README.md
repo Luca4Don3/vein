@@ -440,9 +440,10 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - Direct outbound dials resolve names with blocking `std.sys.Dns`, so one slow
   lookup can pause the single event loop. Proxied domains avoid this by
   delegating resolution to the upstream.
-- Secure DNS upstreams (DoT/DoH) are synchronous and block the event loop for
-  up to `timeouts.dns_ms`; UDP upstreams remain non-blocking. There is no DoQ
-  (DNS-over-QUIC), per-rule CA, or DoH GET support yet.
+- Secure DNS upstreams (DoT, DoH POST via `https://`, and RFC 8484 DoH GET via
+  `https-get://`, with global `dns.ca` or per-rule `ca`) are synchronous and
+  block the event loop for up to `timeouts.dns_ms`; UDP upstreams remain
+  non-blocking. DoQ (DNS-over-QUIC) remains future work.
 - `log_level` controls stderr output; every entry is also kept in a bounded
   in-memory ring for `/logs` (REST and WS, with `?level=`). `/stats` remains the
   live counter view.

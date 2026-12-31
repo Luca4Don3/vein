@@ -671,7 +671,7 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
         if parse_dns_upstream(r.server) is .Some(up) {
             let k = ascii_lower(r.kind.trim().replace("-", "_"))
             let rk = if k == "domain" { RuleKind.Domain } else if k == "domain_keyword" { RuleKind.DomainKeyword } else if k == "domain_wildcard" { RuleKind.DomainWildcard } else { RuleKind.DomainSuffix }
-            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: up })
+            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: up, ca: r.ca.trim().clone() })
         }
     }
     let new_hosts: Map<str, str> = Map.new()
