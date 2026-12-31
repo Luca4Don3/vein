@@ -29,6 +29,7 @@ pub struct OutboundCfg {
     pub sni: str = ""
     pub ca: str = ""
     pub tls: bool = false
+    pub alpn: Vec<str> = []
 }
 
 /// One local or remote proxy provider (Mihomo `proxy-providers`).
