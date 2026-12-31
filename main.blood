@@ -33,6 +33,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
     if args[0] == "--tui" || args[0] == "--tui-dump" {
         return run_tui(args)
     }
+    provide { LinuxPrctl } {
+        if !disable_core_dumps() {
+            std.sys.Stdio.eprintln("vein: warning: prctl(PR_SET_DUMPABLE, 0) failed")
+        }
+    }
     if args[0] == "--tls-bridge" {
         return run_tls_bridge(args)
     }
