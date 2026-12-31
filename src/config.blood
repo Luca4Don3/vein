@@ -376,9 +376,21 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, GeoSi
     let geo: Map<str, Vec<Cidr>> = Map.new()
     for tag in cfg.geoip.keys_view() {
         let file = (cfg.geoip.get_view(tag) ?? "").to_owned()
-        let text = std.sys.Fs.read_text(file)?
-        let nets = parse_cidr_lines(text)?
-        geo.insert(tag.clone(), nets)
+        if ascii_lower(file.trim()).ends_with(".dat") {
+            let bytes = std.sys.Fs.read(file)?
+            let .Some(parsed) = parse_geoip_dat(bytes.view_of()) else {
+                fail ConfigError { msg: "bad geoip file $file" }
+            }
+            for k in parsed.keys_view() {
+                if parsed.get_cloned(k) is .Some(nets) {
+                    geo.insert(k.clone(), nets)
+                }
+            }
+        } else {
+            let text = std.sys.Fs.read_text(file)?
+            let nets = parse_cidr_lines(text)?
+            geo.insert(ascii_lower(tag), nets)
+        }
     }
     let geosites: Map<str, GeoSiteTable> = Map.new()
     for gname in cfg.geosite.keys_view() {
