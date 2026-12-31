@@ -175,7 +175,7 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                     },
                     .Direct => {
                         s.udp_ss_addr = .None
-                        if resolve_addr(dest.host, dest.port, mut srv.resolve_cache) is .Some(target_addr) {
+                        if resolve_addr_cached(dest.host, dest.port, mut srv.resolve_cache, now_ms()) is .Some(target_addr) {
                             if !ensure_udp_upstream(mut poll, mut s, target_addr.ip() is .V6(_)) {
                                 udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
                             } else {
@@ -194,7 +194,7 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                     .Shadowsocks => {
                         if parse_ss_cipher(out.cipher) is .Some(c) {
                             if !c.is_2022() {
-                                if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
+                                if resolve_addr_cached(out.server, out.port, mut srv.resolve_cache, now_ms()) is .Some(ss_addr) {
                                     if !ensure_udp_upstream(mut poll, mut s, ss_addr.ip() is .V6(_)) {
                                         udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
                                     } else {

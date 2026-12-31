@@ -1010,6 +1010,7 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if (method == "POST" || method == "DELETE") && path == "/cache/dns/flush" {
         srv.dns.flush_cache()
+        srv.resolve_cache.clear()
         return http_reply(mut s, 204, "No Content", "")
     }
     http_reply(mut s, 404, "Not Found", "{\"message\":\"not found\"}")

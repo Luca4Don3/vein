@@ -1,6 +1,93 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
+pub struct ResolvedEntry {
+    pub ip: str
+    pub expires_ms: u64
+}
+
+/// Bounded, TTL-expiring cache for direct-dial DNS lookups.
+pub struct ResolveCache {
+    pub entries: Map<str, ResolvedEntry>
+    pub ttl_ms: u64
+    pub max_entries: u64
+}
+
+pub fn ResolveCache.new(ttl_ms: u64, max_entries: u64) -> ResolveCache {
+    ResolveCache {
+        entries: Map.new(),
+        ttl_ms: if ttl_ms == 0 { 60_000 } else { ttl_ms },
+        max_entries: if max_entries == 0 { 2048 } else { max_entries },
+    }
+}
+
+pub fn ResolveCache.get(mut c: ResolveCache, host: str, now: u64) -> Option<str> {
+    if c.entries.get_cloned(host) is .Some(e) {
+        if now < e.expires_ms {
+            return .Some(e.ip)
+        }
+        let _ = c.entries.remove(host)
+    }
+    .None
+}
+
+pub fn ResolveCache.put(mut c: ResolveCache, host: str, ip: str, now: u64) {
+    if c.entries.len() >= c.max_entries {
+        let expired: Vec<str> = []
+        for k in c.entries.keys_view() {
+            if c.entries.get_view(k) is .Some(e) && now >= e.expires_ms {
+                expired.push(k.clone())
+            }
+        }
+        for k in expired {
+            let _ = c.entries.remove(k)
+        }
+        if c.entries.len() >= c.max_entries {
+            c.entries.clear()
+        }
+    }
+    c.entries.insert(host.clone(), ResolvedEntry { ip: ip.clone(), expires_ms: now + c.ttl_ms })
+}
+
+pub fn ResolveCache.clear(mut c: ResolveCache) {
+    c.entries.clear()
+}
+
+pub fn resolve_addr_cached(host: str, port: u16, mut cache: ResolveCache, now: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if parse_ip(host) is .Some(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    if cache.get(host, now) is .Some(text) {
+        if parse_ip(text) is .Some(ip) {
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    let list = try { std.sys.Dns.resolve(host)? } catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => [],
+    }
+    for text in list {
+        if parse_ip(text) is .Some(ip) {
+            cache.put(host, text, now)
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    .None
+}
+
+test "resolve cache honors TTL expiration, size cap and clear" {
+    let c = ResolveCache.new(1000, 2)
+    c.put("a.example", "1.1.1.1", 100)
+    assert c.get("a.example", 500) is .Some(_)
+    assert c.get("a.example", 1100) is .None
+    c.put("b.example", "2.2.2.2", 1100)
+    c.put("c.example", "3.3.3.3", 1100)
+    c.put("d.example", "4.4.4.4", 1200)
+    assert c.entries.len() <= 2
+    assert c.get("d.example", 1200) is .Some(_)
+    c.clear()
+    assert c.entries.len() == 0
+}
+
 pub fn resolve_addr(host: str, port: u16, mut cache: Map<str, str>) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
     if parse_ip(host) is .Some(ip) {
         return .Some(std.sys.SocketAddr.from_ip(ip, port))
@@ -375,7 +462,7 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
     let direct = out.kind is .Direct
     let dial_host = if direct { s.dest.host.clone() } else { out.server.clone() }
     let dial_port = if direct { s.dest.port } else { out.port }
-    let .Some(addr) = resolve_addr(dial_host, dial_port, mut srv.resolve_cache) else {
+    let .Some(addr) = resolve_addr_cached(dial_host, dial_port, mut srv.resolve_cache, now_ms()) else {
         log_line("dial", "cannot resolve ${s.dest.host}")
         srv.pm.record_failure(out.name, now_ms())
         srv.stats.failed += 1
