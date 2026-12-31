@@ -549,7 +549,7 @@ pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
     }
 }
 
-pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.sys.Signals, std.os.Libc } {
+pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.sys.Signals, std.os.Libc } {
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
@@ -629,7 +629,7 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalW
     }
 }
 
-priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
+priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
     let id = raw >> 1
     let is_upstream = (raw & 1) == 1
     let held = srv.sessions.remove(id)
