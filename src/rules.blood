@@ -255,6 +255,8 @@ pub struct Rule {
     pub no_resolve: bool
     pub children: Vec<Rule>
     pub matcher: Option<regex.Matcher>
+    pub geosite_tag: str
+    pub geosite_attrs: Vec<str>
 }
 
 @derive(Copy)
@@ -498,8 +500,8 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .GeoSite => {
             if ctx.host.len() == 0 {
                 false
-            } else if rs.geosites.get_view(r.value) is .Some(t) {
-                t.hits(ctx.host)
+            } else if rs.geosites.get_view(r.geosite_tag) is .Some(t) {
+                t.hits_filtered(ctx.host, r.geosite_attrs)
             } else {
                 false
             }
@@ -656,6 +658,8 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, 
             no_resolve: false,
             children: children,
             matcher: .None,
+            geosite_tag: "",
+            geosite_attrs: [],
         }
     } else {
         compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, geosites, providers, true, depth + 1)?
@@ -675,6 +679,8 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
         no_resolve: src.no_resolve,
         children: [],
         matcher: .None,
+        geosite_tag: "",
+        geosite_attrs: [],
     }
     if norm == "domain" {
         r.kind = .Domain
@@ -701,12 +707,16 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
             fail ConfigError { msg: "GEOIP table not loaded: $value" }
         }
     } else if norm == "geosite" {
-        let tag = ascii_lower(value)
+        let .Some((tag, attrs)) = parse_geosite_selector(value) else {
+            fail ConfigError { msg: "bad GEOSITE selector: $value" }
+        }
         if !geosites.contains(tag) {
             fail ConfigError { msg: "GEOSITE table not loaded: $value" }
         }
         r.kind = .GeoSite
-        r.value = tag
+        r.value = value
+        r.geosite_tag = tag
+        r.geosite_attrs = attrs
     } else if norm == "port" || norm == "dst_port" {
         r.kind = .Port
         let .Some(range) = parse_port_range(value) else { fail ConfigError { msg: "bad DST-PORT: $value" } }
@@ -832,22 +842,28 @@ test "cidr parsing and membership" {
     assert !v6.contains(.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?))
 }
 
-test "geosite rules match plain, suffix and full domains" {
-    let table = GeoSiteTable { plain: ["kw"], suffix: ["example.com"], full: ["full.test"], regex: [] }
+test "geosite rules match plain, suffix, full and @attr domains" {
+    let table = GeoSiteTable {
+        plain: [GeoSiteEntry { value: "kw", attrs: ["cn"] }],
+        suffix: [GeoSiteEntry { value: "example.com", attrs: ["cn"] }, GeoSiteEntry { value: "global.org", attrs: [] }],
+        full: [GeoSiteEntry { value: "full.test", attrs: [] }],
+        regex: [],
+    }
     let sites: Map<str, GeoSiteTable> = Map.new()
     sites.insert("test", table)
     let sources: Vec<RuleSource> = [
-        RuleSource { kind: "geosite", value: "TEST", outbound: "proxy" },
-        RuleSource { kind: "match", value: "", outbound: "direct" },
+        RuleSource { kind: "geosite", value: "TEST@cn", outbound: "direct" },
+        RuleSource { kind: "geosite", value: "TEST@!cn", outbound: "proxy" },
+        RuleSource { kind: "match", value: "", outbound: "reject" },
     ]
     let rs = build_rules_with_providers(sources, move Map.new(), move sites, move Map.new(), "direct")?
-    assert decide(rs, "sub.example.com", .None, .None, 443).matched == "GEOSITE,test"
-    assert decide(rs, "example.com", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "notexample.com", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "sub.example.com", .None, .None, 443).matched == "GEOSITE,test@cn"
+    assert decide(rs, "example.com", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "sub.global.org", .None, .None, 443).matched == "GEOSITE,test@!cn"
+    assert decide(rs, "sub.global.org", .None, .None, 443).outbound == "proxy"
     assert decide(rs, "full.test", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "x.full.test", .None, .None, 443).outbound == "direct"
-    assert decide(rs, "my-kw.net", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "other.net", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "my-kw.net", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "other.net", .None, .None, 443).outbound == "reject"
 }
 
 test "rules match in order and respect suffix boundaries" {

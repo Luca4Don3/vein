@@ -1,63 +1,120 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-/// One parsed GEOSITE category. Domain strings are lower-cased at load time.
+/// One domain entry inside a GEOSITE category, with optional lowercase attribute keys.
+pub struct GeoSiteEntry {
+    pub value: str
+    pub attrs: Vec<str>
+}
+
+/// One compiled regex entry inside a GEOSITE category, with optional lowercase attribute keys.
+pub struct GeoSiteRegex {
+    pub matcher: regex.Matcher
+    pub attrs: Vec<str>
+}
+
+/// One parsed GEOSITE category. Domain strings and attribute keys are lower-cased at load time.
 pub struct GeoSiteTable {
-    pub plain: Vec<str>
-    pub suffix: Vec<str>
-    pub full: Vec<str>
-    pub regex: Vec<regex.Matcher>
+    pub plain: Vec<GeoSiteEntry>
+    pub suffix: Vec<GeoSiteEntry>
+    pub full: Vec<GeoSiteEntry>
+    pub regex: Vec<GeoSiteRegex>
 }
 
 pub fn GeoSiteTable.empty() -> GeoSiteTable {
     GeoSiteTable { plain: [], suffix: [], full: [], regex: [] }
 }
 
-priv fn geosite_add(mut t: GeoSiteTable, kind: u64, value: str) {
+/// Parse a GEOSITE selector such as `google`, `google@cn`, or `google@cn@!ads`
+/// into `(category, filters)` where each filter is `"attr"` or `"!attr"`.
+pub fn parse_geosite_selector(raw: str) -> Option<(str, Vec<str>)> {
+    let s = ascii_lower(raw.trim())
+    if s.len() == 0 {
+        return .None
+    }
+    let parts = s.split("@")
+    let cat = parts[0].trim().clone()
+    if cat.len() == 0 {
+        return .None
+    }
+    let filters: Vec<str> = []
+    let i: u64 = 1
+    while i < parts.len() {
+        let f = parts[i].trim().clone()
+        if f.len() == 0 || f == "!" {
+            return .None
+        }
+        filters.push(f)
+        i += 1
+    }
+    .Some((cat, filters))
+}
+
+priv fn attrs_match(entry_attrs: Vec<str>, filters: Vec<str>) -> bool {
+    for f in filters {
+        if f.starts_with("!") {
+            let key = f[1..]
+            if entry_attrs.contains(key) {
+                return false
+            }
+        } else {
+            if !entry_attrs.contains(f) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn geosite_add(mut t: GeoSiteTable, kind: u64, value: str, move attrs: Vec<str>) {
     if value.len() == 0 {
         return
     }
     let low = ascii_lower(value)
     if kind == 0 {
-        t.plain.push(low)
+        t.plain.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 2 {
-        t.suffix.push(low)
+        t.suffix.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 3 {
-        t.full.push(low)
+        t.full.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 1 {
         let compiled: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(value, regex.CompileOptions {})?) } catch { _ => .None }
         if compiled is .Some(m) {
-            t.regex.push(m)
+            t.regex.push(GeoSiteRegex { matcher: m, attrs: attrs })
         }
     }
 }
 
-pub fn GeoSiteTable.hits(t: GeoSiteTable, host: str) -> bool {
+pub fn GeoSiteTable.hits_filtered(t: GeoSiteTable, host: str, filters: Vec<str>) -> bool {
     if host.len() == 0 {
         return false
     }
     let h = ascii_lower(host)
     for f in t.full {
-        if h == f {
+        if h == f.value && attrs_match(f.attrs, filters) {
             return true
         }
     }
     for s in t.suffix {
-        if suffix_match(h, s) {
+        if suffix_match(h, s.value) && attrs_match(s.attrs, filters) {
             return true
         }
     }
     for p in t.plain {
-        if p.len() > 0 && h.contains(p) {
+        if p.value.len() > 0 && h.contains(p.value) && attrs_match(p.attrs, filters) {
             return true
         }
     }
     for m in t.regex {
-        if regex.is_match(m, h) {
+        if attrs_match(m.attrs, filters) && regex.is_match(m.matcher, h) {
             return true
         }
     }
     false
+}
+
+pub fn GeoSiteTable.hits(t: GeoSiteTable, host: str) -> bool {
+    t.hits_filtered(host, [])
 }
 
 priv fn pb_varint(data: [u8], start: u64) -> Option<(u64, u64)> {
@@ -100,10 +157,40 @@ priv fn pb_skip(data: [u8], at: u64, wire: u64) -> Option<u64> {
     }
 }
 
-/// Parse one `Domain` message: field 1 type, field 2 value; attributes are ignored.
-priv fn parse_geosite_domain(data: [u8]) -> Option<(u64, str)> {
+/// Parse one `Domain.Attribute` message: field 1 key, field 2 bool_value, field 3 int_value.
+/// Returns `Some(lowercased_key)` when the attribute is active.
+priv fn parse_geosite_attr(data: [u8]) -> Option<str> {
+    let key = ""
+    let active = true
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((tag, next)) = pb_varint(data, at) else { return .None }
+        let field = tag >> 3
+        let wire = tag & 7
+        if wire == 2 && field == 1 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            key = ascii_lower(bytes_text(data[body..(body + len)]).trim())
+            at = body + len
+        } else if wire == 0 && (field == 2 || field == 3) {
+            let .Some((v, after)) = pb_varint(data, next) else { return .None }
+            active = v != 0
+            at = after
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    if key.len() == 0 || !active {
+        return .None
+    }
+    .Some(key)
+}
+
+/// Parse one `Domain` message: field 1 type, field 2 value, field 3 repeated Attribute.
+priv fn parse_geosite_domain(data: [u8]) -> Option<(u64, str, Vec<str>)> {
     let kind: u64 = 0
     let value = ""
+    let attrs: Vec<str> = []
     let at: u64 = 0
     while at < data.len() {
         let .Some((key, next)) = pb_varint(data, at) else { return .None }
@@ -113,6 +200,12 @@ priv fn parse_geosite_domain(data: [u8]) -> Option<(u64, str)> {
             let .Some((len, body)) = pb_length(data, next) else { return .None }
             if field == 2 {
                 value = bytes_text(data[body..(body + len)])
+            } else if field == 3 {
+                if parse_geosite_attr(data[body..(body + len)]) is .Some(attr_key) {
+                    if !attrs.contains(attr_key) {
+                        attrs.push(attr_key)
+                    }
+                }
             }
             at = body + len
         } else if wire == 0 && field == 1 {
@@ -127,7 +220,7 @@ priv fn parse_geosite_domain(data: [u8]) -> Option<(u64, str)> {
     if value.len() == 0 {
         return .None
     }
-    .Some((kind, value))
+    .Some((kind, value, attrs))
 }
 
 /// Parse one `GeoSite` message: field 1 country code, field 2 repeated Domain.
@@ -144,8 +237,8 @@ priv fn parse_geosite_entry(data: [u8]) -> Option<(str, GeoSiteTable)> {
             if field == 1 {
                 code = bytes_text(data[body..(body + len)])
             } else if field == 2 {
-                let .Some((kind, value)) = parse_geosite_domain(data[body..(body + len)]) else { return .Some((ascii_lower(code), table)) }
-                geosite_add(mut table, kind, value)
+                let .Some((kind, value, attrs)) = parse_geosite_domain(data[body..(body + len)]) else { return .Some((ascii_lower(code), table)) }
+                geosite_add(mut table, kind, value, move attrs)
             }
             at = body + len
         } else {
@@ -225,4 +318,76 @@ test "geosite protobuf parsing and matching" {
     assert !t.hits("x.full.test")
     assert t.hits("my-kw-host.net")
     assert !t.hits("other.net")
+}
+
+test "geosite attribute protobuf parsing and @attr filtering" {
+    let list = std.bytes.Bytes.new()
+    let site = std.bytes.Bytes.new()
+    site.push_byte(0x0a)
+    site.push_byte(6)
+    site.push_str("GOOGLE")
+    // Domain 1: google.cn with attr { key: "cn", bool_value: true }
+    let attr_cn = std.bytes.Bytes.new()
+    attr_cn.push_byte(0x0a)
+    attr_cn.push_byte(2)
+    attr_cn.push_str("cn")
+    attr_cn.push_byte(0x10)
+    attr_cn.push_byte(1)
+    let dom1 = std.bytes.Bytes.new()
+    dom1.push_byte(0x08)
+    dom1.push_byte(2)
+    dom1.push_byte(0x12)
+    dom1.push_byte(9)
+    dom1.push_str("google.cn")
+    dom1.push_byte(0x1a)
+    dom1.push_byte(attr_cn.len().to_u8())
+    dom1.push_bytes(attr_cn.view_of())
+    // Domain 2: google.com with attr { key: "cn", bool_value: false } (inactive) and attr { key: "ads", int_value: 1 }
+    let attr_false = std.bytes.Bytes.new()
+    attr_false.push_byte(0x0a)
+    attr_false.push_byte(2)
+    attr_false.push_str("cn")
+    attr_false.push_byte(0x10)
+    attr_false.push_byte(0)
+    let attr_ads = std.bytes.Bytes.new()
+    attr_ads.push_byte(0x0a)
+    attr_ads.push_byte(3)
+    attr_ads.push_str("ads")
+    attr_ads.push_byte(0x18)
+    attr_ads.push_byte(1)
+    let dom2 = std.bytes.Bytes.new()
+    dom2.push_byte(0x08)
+    dom2.push_byte(2)
+    dom2.push_byte(0x12)
+    dom2.push_byte(10)
+    dom2.push_str("google.com")
+    dom2.push_byte(0x1a)
+    dom2.push_byte(attr_false.len().to_u8())
+    dom2.push_bytes(attr_false.view_of())
+    dom2.push_byte(0x1a)
+    dom2.push_byte(attr_ads.len().to_u8())
+    dom2.push_bytes(attr_ads.view_of())
+    for d in [dom1.view_of(), dom2.view_of()] {
+        site.push_byte(0x12)
+        site.push_byte(d.len().to_u8())
+        site.push_bytes(d)
+    }
+    list.push_byte(0x0a)
+    list.push_byte(site.len().to_u8())
+    list.push_bytes(site.view_of())
+    let .Some(sites) = parse_geosite_dat(list.view_of()) else { assert false; return }
+    let .Some(t) = sites.get_view("google") else { assert false; return }
+    assert t.hits("www.google.cn")
+    assert t.hits("www.google.com")
+    assert t.hits_filtered("www.google.cn", ["cn"])
+    assert !t.hits_filtered("www.google.com", ["cn"])
+    assert t.hits_filtered("www.google.com", ["!cn"])
+    assert !t.hits_filtered("www.google.cn", ["!cn"])
+    assert t.hits_filtered("www.google.com", ["!cn", "ads"])
+    assert !t.hits_filtered("www.google.com", ["!cn", "!ads"])
+    let .Some(sel) = parse_geosite_selector("Google@CN@!ads") else { assert false; return }
+    assert sel.0 == "google" && sel.1.len() == 2 && sel.1[0] == "cn" && sel.1[1] == "!ads"
+    assert parse_geosite_selector("google@") is .None
+    assert parse_geosite_selector("google@!") is .None
+    assert parse_geosite_selector("@cn") is .None
 }
