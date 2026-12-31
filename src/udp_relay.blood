@@ -214,8 +214,48 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                                 } else {
                                     udp_drop(mut srv, mut s, out.name, "cannot resolve server")
                                 }
+                            } else if c is .Ss2022ChaCha20Poly1305 {
+                                if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(ss_addr) {
+                                    if !ensure_udp_upstream(mut poll, mut s, ss_addr.ip() is .V6(_)) {
+                                        udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
+                                    } else {
+                                        if s.udp_ss2022_sid == 0 {
+                                            let sid_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(8)?) } catch { std.os.Errno { .. } => .None }
+                                            if sid_opt is .Some(sb) && sb.len() == 8 {
+                                                let sid = std.bytes.load_u64_be(sb, 0)
+                                                s.udp_ss2022_sid = if sid == 0 { 1 } else { sid }
+                                                s.udp_ss2022_pid = 0
+                                            }
+                                        }
+                                        let nonce_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(24)?) } catch { std.os.Errno { .. } => .None }
+                                        if s.udp_ss2022_sid != 0 && nonce_opt is .Some(nonce) {
+                                            let payload = raw[pkt.payload_offset..]
+                                            let enc = std.bytes.Bytes.with_capacity(24 + payload.len() + 96)
+                                            let pid = s.udp_ss2022_pid
+                                            s.udp_ss2022_pid += 1
+                                            let pad: [u8; 0] = []
+                                            if ss2022_udp_encrypt(out.pass, nonce, s.udp_ss2022_sid, pid, unix_secs(), pad, dest.host, dest.port, payload, mut enc) {
+                                                s.udp_dests.clear()
+                                                s.udp_ss_addr = .Some(ss_addr)
+                                                s.udp_ss_cipher = c
+                                                s.udp_ss_pass = out.pass.clone()
+                                                let uf = std.os.from_raw(s.udp_up_fd)
+                                                let sent = try { std.sys.Net.send_to(uf, ss_addr, enc.view_of())? } catch { std.sys.IoError { .. } => 0 }
+                                                let _ = std.os.into_raw(move uf)
+                                                srv.stats.up_bytes += sent
+                                                s.up_bytes += sent
+                                            } else {
+                                                udp_drop(mut srv, mut s, out.name, "SS2022 UDP encrypt failed")
+                                            }
+                                        } else {
+                                            udp_drop(mut srv, mut s, out.name, "random nonce failed")
+                                        }
+                                    }
+                                } else {
+                                    udp_drop(mut srv, mut s, out.name, "cannot resolve server")
+                                }
                             } else {
-                                udp_drop(mut srv, mut s, out.name, "Shadowsocks 2022 UDP is not implemented")
+                                udp_drop(mut srv, mut s, out.name, "Shadowsocks 2022 AES-GCM UDP requires AES-ECB and is not implemented")
                             }
                         } else {
                             udp_drop(mut srv, mut s, out.name, "unsupported Shadowsocks cipher")
@@ -263,7 +303,12 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
                 let raw = buf.view_of()[0..info.len]
                 if is_ss {
                     let plain = std.bytes.Bytes.with_capacity(raw.len())
-                    if ss_udp_decrypt(s.udp_ss_cipher, s.udp_ss_pass, raw, mut plain) is .Some(inner) {
+                    let inner_opt = if s.udp_ss_cipher is .Ss2022ChaCha20Poly1305 {
+                        ss2022_udp_decrypt(s.udp_ss_pass, s.udp_ss2022_sid, unix_secs(), raw, mut plain)
+                    } else {
+                        ss_udp_decrypt(s.udp_ss_cipher, s.udp_ss_pass, raw, mut plain)
+                    }
+                    if inner_opt is .Some(inner) {
                         let wrapped = build_udp_packet_dest(inner.host, inner.port, inner.ip, plain.view_of()[inner.consumed..])
                         let cf = std.os.from_raw(s.udp_client_fd)
                         let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
