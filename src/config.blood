@@ -72,6 +72,7 @@ pub struct DnsRuleCfg {
     pub kind: str = "domain_suffix"
     pub value: str = ""
     pub server: str = ""
+    pub ca: str = ""
 }
 
 /// The built-in DNS forwarder and split resolver.
@@ -112,6 +113,8 @@ pub struct Config {
     pub proxy_providers: Map<str, ProxyProviderCfg> = Map.new()
     /// Provider name -> expanded outbound names; filled during loading.
     pub proxy_provider_members: Map<str, Vec<str>> = Map.new()
+    /// Provider name -> optional subscription-userinfo metadata from remote HTTP(S) headers.
+    pub proxy_provider_subinfo: Map<str, SubscriptionInfo> = Map.new()
     pub rules: Vec<RuleSource> = []
     pub rule_providers: Map<str, RuleProviderCfg> = Map.new()
     pub geoip: Map<str, str> = Map.new()
@@ -296,6 +299,7 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs, st
         return cfg
     }
     let provider_names: Map<str, Vec<str>> = Map.new()
+    let provider_subinfo: Map<str, SubscriptionInfo> = Map.new()
     for pname in cfg.proxy_providers.keys_view() {
         let p = cfg.proxy_providers.get_cloned(pname) ?? ProxyProviderCfg {}
         let kind = ascii_lower(if p.type.len() > 0 { p.type.clone() } else { p.kind.clone() }.trim())
@@ -308,10 +312,13 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs, st
             if p.url.trim().len() == 0 {
                 fail ConfigError { msg: "proxy provider $pname: url is required" }
             }
-            let .Some(text) = fetch_text_cached(p.url, p.ca, p.path.trim()) else {
+            let .Some((fetched_text, sub_opt)) = fetch_text_cached_with_subinfo(p.url, p.ca, p.path.trim()) else {
                 fail ConfigError { msg: "proxy provider $pname: fetch failed and no cache" }
             }
-            text
+            if sub_opt is .Some(si) {
+                provider_subinfo.insert(ascii_lower(pname), si)
+            }
+            fetched_text
         } else {
             fail ConfigError { msg: "proxy provider $pname: unsupported type ${p.kind}" }
         }
@@ -354,6 +361,7 @@ pub fn expand_proxy_providers(move cfg: Config) -> Config needs { std.sys.Fs, st
     }
     cfg.proxy_groups = groups
     cfg.proxy_provider_members = provider_names
+    cfg.proxy_provider_subinfo = provider_subinfo
     cfg
 }
 
@@ -376,9 +384,21 @@ pub fn load_external_tables(cfg: Config) -> (Map<str, Vec<Cidr>>, Map<str, GeoSi
     let geo: Map<str, Vec<Cidr>> = Map.new()
     for tag in cfg.geoip.keys_view() {
         let file = (cfg.geoip.get_view(tag) ?? "").to_owned()
-        let text = std.sys.Fs.read_text(file)?
-        let nets = parse_cidr_lines(text)?
-        geo.insert(tag.clone(), nets)
+        if ascii_lower(file.trim()).ends_with(".dat") {
+            let bytes = std.sys.Fs.read(file)?
+            let .Some(parsed) = parse_geoip_dat(bytes.view_of()) else {
+                fail ConfigError { msg: "bad geoip file $file" }
+            }
+            for k in parsed.keys_view() {
+                if parsed.get_cloned(k) is .Some(nets) {
+                    geo.insert(k.clone(), nets)
+                }
+            }
+        } else {
+            let text = std.sys.Fs.read_text(file)?
+            let nets = parse_cidr_lines(text)?
+            geo.insert(ascii_lower(tag), nets)
+        }
     }
     let geosites: Map<str, GeoSiteTable> = Map.new()
     for gname in cfg.geosite.keys_view() {

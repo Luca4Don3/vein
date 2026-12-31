@@ -213,6 +213,7 @@ pub enum RuleKind {
     InName
     InType
     Network
+    ProcessName
     RuleSetRef
     LogicalAnd
     LogicalOr
@@ -236,6 +237,7 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .InName => "IN-NAME",
         .InType => "IN-TYPE",
         .Network => "NETWORK",
+        .ProcessName => "PROCESS-NAME",
         .RuleSetRef => "RULE-SET",
         .LogicalAnd => "AND",
         .LogicalOr => "OR",
@@ -255,6 +257,8 @@ pub struct Rule {
     pub no_resolve: bool
     pub children: Vec<Rule>
     pub matcher: Option<regex.Matcher>
+    pub geosite_tag: str
+    pub geosite_attrs: Vec<str>
 }
 
 @derive(Copy)
@@ -404,6 +408,7 @@ pub struct MatchContext {
     pub in_name: str
     pub in_type: str
     pub network: str
+    pub process_name: str = ""
 }
 
 /// Rules plus GEOIP and rule-provider tables, evaluated in order.
@@ -413,6 +418,7 @@ pub struct RuleSet {
     pub geosites: Map<str, GeoSiteTable>
     pub providers: Map<str, RuleProviderData>
     pub fallback: str
+    pub has_process_rules: bool
 }
 
 /// The rule that won and the outbound it selected.
@@ -498,8 +504,8 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .GeoSite => {
             if ctx.host.len() == 0 {
                 false
-            } else if rs.geosites.get_view(r.value) is .Some(t) {
-                t.hits(ctx.host)
+            } else if rs.geosites.get_view(r.geosite_tag) is .Some(t) {
+                t.hits_filtered(ctx.host, r.geosite_attrs)
             } else {
                 false
             }
@@ -509,6 +515,7 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .InName => ctx.in_name.len() > 0 && ascii_lower(ctx.in_name) == r.value,
         .InType => ctx.in_type.len() > 0 && ascii_lower(ctx.in_type) == r.value,
         .Network => ctx.network.len() > 0 && ascii_lower(ctx.network) == r.value,
+        .ProcessName => ctx.process_name.len() > 0 && ascii_lower(ctx.process_name) == r.value,
         .RuleSetRef => provider_hits(rs, r.value, ctx),
         .LogicalAnd => {
             let ok = for c in r.children {
@@ -656,6 +663,8 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, geosites: Map<str, 
             no_resolve: false,
             children: children,
             matcher: .None,
+            geosite_tag: "",
+            geosite_attrs: [],
         }
     } else {
         compile_one_rule(RuleSource { kind: kind, value: value, outbound: "", no_resolve: false }, geo, geosites, providers, true, depth + 1)?
@@ -675,6 +684,8 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
         no_resolve: src.no_resolve,
         children: [],
         matcher: .None,
+        geosite_tag: "",
+        geosite_attrs: [],
     }
     if norm == "domain" {
         r.kind = .Domain
@@ -701,12 +712,16 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
             fail ConfigError { msg: "GEOIP table not loaded: $value" }
         }
     } else if norm == "geosite" {
-        let tag = ascii_lower(value)
+        let .Some((tag, attrs)) = parse_geosite_selector(value) else {
+            fail ConfigError { msg: "bad GEOSITE selector: $value" }
+        }
         if !geosites.contains(tag) {
             fail ConfigError { msg: "GEOSITE table not loaded: $value" }
         }
         r.kind = .GeoSite
-        r.value = tag
+        r.value = value
+        r.geosite_tag = tag
+        r.geosite_attrs = attrs
     } else if norm == "port" || norm == "dst_port" {
         r.kind = .Port
         let .Some(range) = parse_port_range(value) else { fail ConfigError { msg: "bad DST-PORT: $value" } }
@@ -726,6 +741,11 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, geosites: Ma
             fail ConfigError { msg: "bad NETWORK: $value" }
         }
         r.kind = .Network
+    } else if norm == "process_name" {
+        if value.len() == 0 {
+            fail ConfigError { msg: "bad PROCESS-NAME: empty" }
+        }
+        r.kind = .ProcessName
     } else if norm == "rule_set" {
         if !allow_ruleset {
             fail ConfigError { msg: "nested RULE-SET is not supported: $value" }
@@ -796,11 +816,39 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
     }
 }
 
+priv fn rule_uses_process(r: Rule) -> bool {
+    if r.kind is .ProcessName {
+        return true
+    }
+    for c in r.children {
+        if rule_uses_process(c) {
+            return true
+        }
+    }
+    false
+}
+
 /// Compile JSON rule sources into the matcher used by the hot path.
 pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, fallback: str) -> RuleSet fails { ConfigError } {
     let rules: Vec<Rule> = []
+    let has_proc = false
     for src in sources {
-        rules.push(compile_one_rule(src, geo, geosites, providers, true, 0)?)
+        let compiled = compile_one_rule(src, geo, geosites, providers, true, 0)?
+        if rule_uses_process(compiled) {
+            has_proc = true
+        }
+        rules.push(compiled)
+    }
+    if !has_proc {
+        for pname in providers.keys_view() {
+            if providers.get_view(pname) is .Some(p) {
+                for pr in p.rules {
+                    if rule_uses_process(pr) {
+                        has_proc = true
+                    }
+                }
+            }
+        }
     }
     let geo_sets: Map<str, IpSet> = Map.new()
     for tag in geo.keys_view() {
@@ -810,7 +858,22 @@ pub fn build_rules_with_providers(sources: Vec<RuleSource>, move geo: Map<str, V
             geo_sets.insert(tag.clone(), IpSet.from_cidrs(copy))
         }
     }
-    RuleSet { rules: rules, geo: geo_sets, geosites: geosites, providers: providers, fallback: fallback.clone() }
+    RuleSet { rules: rules, geo: geo_sets, geosites: geosites, providers: providers, fallback: fallback.clone(), has_process_rules: has_proc }
+}
+
+test "PROCESS-NAME rules match case-insensitively and track lazy lookup flag" {
+    let rs_none = build_rules([RuleSource { kind: "match", value: "", outbound: "direct" }], move Map.new(), "direct")?
+    assert !rs_none.has_process_rules
+
+    let rs = build_rules([
+        RuleSource { kind: "PROCESS-NAME", value: "Curl", outbound: "proxy" },
+        RuleSource { kind: "match", value: "", outbound: "direct" },
+    ], move Map.new(), "direct")?
+    assert rs.has_process_rules
+    let hit = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "http", network: "tcp", process_name: "curl" })
+    assert hit.outbound == "proxy" && hit.matched == "PROCESS-NAME,curl"
+    let miss = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "http", network: "tcp", process_name: "firefox" })
+    assert miss.outbound == "direct"
 }
 
 /// Compile JSON rule sources without external rule providers.
@@ -832,22 +895,28 @@ test "cidr parsing and membership" {
     assert !v6.contains(.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?))
 }
 
-test "geosite rules match plain, suffix and full domains" {
-    let table = GeoSiteTable { plain: ["kw"], suffix: ["example.com"], full: ["full.test"], regex: [] }
+test "geosite rules match plain, suffix, full and @attr domains" {
+    let table = GeoSiteTable {
+        plain: [GeoSiteEntry { value: "kw", attrs: ["cn"] }],
+        suffix: [GeoSiteEntry { value: "example.com", attrs: ["cn"] }, GeoSiteEntry { value: "global.org", attrs: [] }],
+        full: [GeoSiteEntry { value: "full.test", attrs: [] }],
+        regex: [],
+    }
     let sites: Map<str, GeoSiteTable> = Map.new()
     sites.insert("test", table)
     let sources: Vec<RuleSource> = [
-        RuleSource { kind: "geosite", value: "TEST", outbound: "proxy" },
-        RuleSource { kind: "match", value: "", outbound: "direct" },
+        RuleSource { kind: "geosite", value: "TEST@cn", outbound: "direct" },
+        RuleSource { kind: "geosite", value: "TEST@!cn", outbound: "proxy" },
+        RuleSource { kind: "match", value: "", outbound: "reject" },
     ]
     let rs = build_rules_with_providers(sources, move Map.new(), move sites, move Map.new(), "direct")?
-    assert decide(rs, "sub.example.com", .None, .None, 443).matched == "GEOSITE,test"
-    assert decide(rs, "example.com", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "notexample.com", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "sub.example.com", .None, .None, 443).matched == "GEOSITE,test@cn"
+    assert decide(rs, "example.com", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "sub.global.org", .None, .None, 443).matched == "GEOSITE,test@!cn"
+    assert decide(rs, "sub.global.org", .None, .None, 443).outbound == "proxy"
     assert decide(rs, "full.test", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "x.full.test", .None, .None, 443).outbound == "direct"
-    assert decide(rs, "my-kw.net", .None, .None, 443).outbound == "proxy"
-    assert decide(rs, "other.net", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "my-kw.net", .None, .None, 443).outbound == "direct"
+    assert decide(rs, "other.net", .None, .None, 443).outbound == "reject"
 }
 
 test "rules match in order and respect suffix boundaries" {

@@ -692,3 +692,236 @@ test "shadowsocks AEAD UDP encrypt/decrypt round-trip and tamper detection" {
         assert ss_udp_decrypt(c, "udp-pass", bad, mut dump) is .None
     }
 }
+
+priv fn u32_add(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xffff_ffffu64).to_u32()
+}
+
+priv fn u32_rotl(v: u32, n: u32) -> u32 {
+    (v << n) | (v >> (32 - n))
+}
+
+priv fn chacha_qr(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = u32_add(s[a], s[b])
+    s[d] = u32_rotl(s[d] ^ s[a], 16)
+    s[c] = u32_add(s[c], s[d])
+    s[b] = u32_rotl(s[b] ^ s[c], 12)
+    s[a] = u32_add(s[a], s[b])
+    s[d] = u32_rotl(s[d] ^ s[a], 8)
+    s[c] = u32_add(s[c], s[d])
+    s[b] = u32_rotl(s[b] ^ s[c], 7)
+}
+
+priv fn load_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24)
+}
+
+priv fn store_u32_le(mut out: [u8; 32], at: u64, v: u32) {
+    out[at] = (v & 0xff).to_u8()
+    out[at + 1] = ((v >> 8) & 0xff).to_u8()
+    out[at + 2] = ((v >> 16) & 0xff).to_u8()
+    out[at + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+/// Constant-time ARX HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha).
+pub fn hchacha20(key: [u8], nonce16: [u8]) -> Option<[u8; 32]> {
+    if key.len() != 32 || nonce16.len() != 16 {
+        return .None
+    }
+    let s = [0u32; 16]
+    s[0] = 0x61707865u32
+    s[1] = 0x3320646eu32
+    s[2] = 0x79622d32u32
+    s[3] = 0x6b206574u32
+    for i in 0..8 {
+        s[4 + i] = load_u32_le(key, i * 4)
+    }
+    for i in 0..4 {
+        s[12 + i] = load_u32_le(nonce16, i * 4)
+    }
+    for _ in 0..10 {
+        chacha_qr(mut s, 0, 4, 8, 12)
+        chacha_qr(mut s, 1, 5, 9, 13)
+        chacha_qr(mut s, 2, 6, 10, 14)
+        chacha_qr(mut s, 3, 7, 11, 15)
+        chacha_qr(mut s, 0, 5, 10, 15)
+        chacha_qr(mut s, 1, 6, 11, 12)
+        chacha_qr(mut s, 2, 7, 8, 13)
+        chacha_qr(mut s, 3, 4, 9, 14)
+    }
+    let out = [0u8; 32]
+    for i in 0..4 {
+        store_u32_le(mut out, i * 4, s[i])
+        store_u32_le(mut out, 16 + i * 4, s[12 + i])
+    }
+    .Some(out)
+}
+
+priv fn xchacha20_poly1305_seal(key: [u8], nonce24: [u8], plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    if key.len() != 32 || nonce24.len() != 24 {
+        return false
+    }
+    let .Some(subkey) = hchacha20(key, nonce24[0..16]) else { return false }
+    let nonce12 = [0u8; 12]
+    for i in 0..8 {
+        nonce12[4 + i] = nonce24[16 + i]
+    }
+    let aad: [u8; 0] = []
+    let ok = try {
+        std.crypto.chacha20_poly1305_seal(subkey, nonce12, aad, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false,
+    }
+    std.mem.volatile_zero(mut subkey)
+    ok
+}
+
+priv fn xchacha20_poly1305_open(key: [u8], nonce24: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    if key.len() != 32 || nonce24.len() != 24 {
+        return false
+    }
+    let .Some(subkey) = hchacha20(key, nonce24[0..16]) else { return false }
+    let nonce12 = [0u8; 12]
+    for i in 0..8 {
+        nonce12[4 + i] = nonce24[16 + i]
+    }
+    let aad: [u8; 0] = []
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(subkey, nonce12, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    std.mem.volatile_zero(mut subkey)
+    ok
+}
+
+/// Encrypt one Shadowsocks 2022 (`2022-blake3-chacha20-poly1305`) UDP client request packet:
+/// `[nonce:24][XChaCha20-Poly1305(sid:8 | pid:8 | type:1=0 | ts:8 | pad_len:2 | pad | ATYP|ADDR|PORT | payload)]`.
+pub fn ss2022_udp_encrypt(psk_b64: str, nonce24: [u8], session_id: u64, packet_id: u64, now_unix: u64, padding: [u8], host: str, port: u16, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if nonce24.len() != 24 || padding.len() > 900 {
+        return false
+    }
+    let .Some(psk) = ss2022_decode_psk(psk_b64, 32) else { return false }
+    let addr = ss_encode_addr(host, port)
+    let body = std.bytes.Bytes.with_capacity(27 + padding.len() + addr.len() + payload.len())
+    body.push_u64_be(session_id)
+    body.push_u64_be(packet_id)
+    body.push_byte(0u8)
+    body.push_u64_be(now_unix)
+    body.push_u16_be(padding.len().to_u16())
+    if padding.len() > 0 {
+        body.push_bytes(padding)
+    }
+    body.push_bytes(addr)
+    if payload.len() > 0 {
+        body.push_bytes(payload)
+    }
+    out.push_bytes(nonce24)
+    let ok = xchacha20_poly1305_seal(psk, nonce24, body.view_of(), mut out)
+    std.mem.volatile_zero(mut psk)
+    ok
+}
+
+/// Decrypt one Shadowsocks 2022 (`2022-blake3-chacha20-poly1305`) UDP server response packet.
+/// Validates AEAD tag, server packet type (`1`), `client_session_id`, and `+/-300s` timestamp window.
+pub fn ss2022_udp_decrypt(psk_b64: str, expected_client_sid: u64, now_unix: u64, packet: [u8], mut plain_out: std.bytes.Bytes) -> Option<SsUdpAddr> {
+    if packet.len() < 24 + SS_TAG_LEN + 35 + 4 {
+        return .None
+    }
+    let .Some(psk) = ss2022_decode_psk(psk_b64, 32) else { return .None }
+    let body = std.bytes.Bytes.with_capacity(packet.len() - 24)
+    let ok = xchacha20_poly1305_open(psk, packet[0..24], packet[24..], mut body)
+    std.mem.volatile_zero(mut psk)
+    if !ok {
+        return .None
+    }
+    let v = body.view_of()
+    if v.len() < 39 {
+        return .None
+    }
+    if v[16] != 1u8 {
+        return .None
+    }
+    let ts = std.bytes.load_u64_be(v, 17)
+    let diff = if ts >= now_unix { ts - now_unix } else { now_unix - ts }
+    if diff > 300 {
+        return .None
+    }
+    let client_sid = std.bytes.load_u64_be(v, 25)
+    if client_sid != expected_client_sid {
+        return .None
+    }
+    let pad_len = ((v[33].to_u64()) << 8) | v[34].to_u64()
+    if 35 + pad_len + 4 > v.len() {
+        return .None
+    }
+    plain_out.push_bytes(v[(35 + pad_len)..])
+    ss_decode_addr(plain_out.view_of())
+}
+
+test "hchacha20 matches draft-irtf-cfrg-xchacha test vector" {
+    let key = [0u8; 32]
+    for i in 0..32 { key[i] = i.to_u8() }
+    let nonce16: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a,
+        0x00, 0x00, 0x00, 0x00, 0x31, 0x41, 0x59, 0x27,
+    ]
+    let expected: [u8; 32] = [
+        0x82, 0x41, 0x3b, 0x42, 0x27, 0xb2, 0x7b, 0xfe,
+        0xd3, 0x0e, 0x42, 0x50, 0x8a, 0x87, 0x7d, 0x73,
+        0xa0, 0xf9, 0xe4, 0xd5, 0x8a, 0x74, 0xa8, 0x53,
+        0xc1, 0x2e, 0xc4, 0x13, 0x26, 0xd3, 0xec, 0xdc,
+    ]
+    let .Some(got) = hchacha20(key, nonce16) else { assert false; return }
+    for i in 0..32 {
+        assert got[i] == expected[i]
+    }
+}
+
+test "shadowsocks 2022 chacha20 UDP request/response and negative checks" {
+    let raw_psk: Vec<u8> = []
+    for i in 0..32 { raw_psk.push((i + 17).to_u8()) }
+    let psk = std.enc.base64_str(raw_psk, .Standard)
+    let nonce = [0u8; 24]
+    for i in 0..24 { nonce[i] = (i + 5).to_u8() }
+    let pad: [u8; 3] = [0xaa, 0xbb, 0xcc]
+    let req = std.bytes.Bytes.new()
+    assert ss2022_udp_encrypt(psk, nonce, 0x1122334455667788u64, 1, 1700000000, pad, "1.1.1.1", 53, std.bytes.of_str("q"), mut req)
+    assert req.len() > 24 + SS_TAG_LEN + 27
+
+    // Simulate SS2022 server UDP response packet
+    let resp_body = std.bytes.Bytes.new()
+    resp_body.push_u64_be(0x9988776655443322u64)
+    resp_body.push_u64_be(7)
+    resp_body.push_byte(1u8)
+    resp_body.push_u64_be(1700000005)
+    resp_body.push_u64_be(0x1122334455667788u64)
+    resp_body.push_u16_be(2)
+    resp_body.push_byte(0xde)
+    resp_body.push_byte(0xad)
+    resp_body.push_bytes(ss_encode_addr("1.1.1.1", 53))
+    resp_body.push_str("ans")
+    let resp_wire = std.bytes.Bytes.new()
+    resp_wire.push_bytes(nonce)
+    assert xchacha20_poly1305_seal(raw_psk, nonce, resp_body.view_of(), mut resp_wire)
+
+    let plain = std.bytes.Bytes.new()
+    let .Some(addr) = ss2022_udp_decrypt(psk, 0x1122334455667788u64, 1700000010, resp_wire.view_of(), mut plain) else { assert false; return }
+    assert addr.host == "1.1.1.1" && addr.port == 53
+    assert bytes_text(plain.view_of()[addr.consumed..]) == "ans"
+
+    // Wrong client_session_id is rejected
+    let d1 = std.bytes.Bytes.new()
+    assert ss2022_udp_decrypt(psk, 0x0000000000000001u64, 1700000010, resp_wire.view_of(), mut d1) is .None
+    // Stale timestamp (>300s) is rejected
+    let d2 = std.bytes.Bytes.new()
+    assert ss2022_udp_decrypt(psk, 0x1122334455667788u64, 1700000500, resp_wire.view_of(), mut d2) is .None
+    // Tampered ciphertext is rejected
+    let bad = resp_wire.into_vec()
+    let last = bad.len() - 1
+    bad[last] = bad[last] ^ 0x01u8
+    let d3 = std.bytes.Bytes.new()
+    assert ss2022_udp_decrypt(psk, 0x1122334455667788u64, 1700000010, bad, mut d3) is .None
+}

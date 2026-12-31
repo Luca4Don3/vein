@@ -23,14 +23,40 @@ pub fn decode_original_v4(raw: u64) -> Option<std.sys.SocketAddr> {
     .Some(std.sys.SocketAddr.v4(ip, port_be.swap_bytes()))
 }
 
+/// Decode the little-endian sockaddr_in6 returned by IP6T_SO_ORIGINAL_DST.
+pub fn decode_original_v6(raw: [u8]) -> Option<std.sys.SocketAddr> {
+    if raw.len() < 24 {
+        return .None
+    }
+    let family = raw[0].to_u16() | (raw[1].to_u16() << 8)
+    if family != 10u16 {
+        return .None
+    }
+    let port = (raw[2].to_u16() << 8) | raw[3].to_u16()
+    let oct = [0u8; 16]
+    for i in 0..16 {
+        oct[i] = raw[8 + i]
+    }
+    let ip = std.sys.Ipv6Addr.from_octets(oct)
+    .Some(std.sys.SocketAddr.v6(ip, port))
+}
+
 priv fn getsockopt_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
     let value = std.os.SockValue { bytes: [0u8; 128] }
     let len = std.os.SockLen { len: 128 }
     let ok = try { std.os.Libc.getsockopt(fd, 0, 80, mut value, mut len)?; true } catch { std.os.Errno { code: _ } => false }
-    if !ok || len.len < 8 {
-        return .None
+    if ok && len.len >= 8 {
+        if decode_original_v4(value.load_u64_le(0)) is .Some(addr) {
+            return .Some(addr)
+        }
     }
-    decode_original_v4(value.load_u64_le(0))
+    let value6 = std.os.SockValue { bytes: [0u8; 128] }
+    let len6 = std.os.SockLen { len: 128 }
+    let ok6 = try { std.os.Libc.getsockopt(fd, 41, 80, mut value6, mut len6)?; true } catch { std.os.Errno { code: _ } => false }
+    if ok6 && len6.len >= 24 {
+        return decode_original_v6(value6.bytes)
+    }
+    .None
 }
 
 /// Original destination for either transparent mode.
@@ -44,14 +70,21 @@ pub fn original_dst(fd: i32, kind: InKind) -> Option<std.sys.SocketAddr> needs {
     }
 }
 
-/// Create a Linux TPROXY listener: IP_TRANSPARENT must be set before bind.
+/// Create a Linux TPROXY listener (IPv4 or IPv6): IP_TRANSPARENT / IPV6_TRANSPARENT must be set before bind.
 pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
-    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let is_v6 = addr.is_v6()
+    let fd = if is_v6 {
+        std.sys.Net.socket(.V6, .Stream)?
+    } else {
+        std.sys.Net.socket(.V4, .Stream)?
+    }
     let raw = std.os.into_raw(move fd)
     let ok = true
+    let transp_level: i32 = if is_v6 { 41 } else { 0 }
+    let transp_opt: i32 = if is_v6 { 75 } else { 19 }
     let configured = try {
         std.os.Libc.setsockopt(raw, 1, 2, std.os.SockOpt { value: 1 }, 4)?
-        std.os.Libc.setsockopt(raw, 0, 19, std.os.SockOpt { value: 1 }, 4)?
+        std.os.Libc.setsockopt(raw, transp_level, transp_opt, std.os.SockOpt { value: 1 }, 4)?
         true
     } catch { std.os.Errno { code: _ } => false }
     if !configured { ok = false }
@@ -79,6 +112,24 @@ test "original destination decode" {
     assert got.port() == 443
     assert got.text() == "93.184.216.34:443"
     assert decode_original_v4(10) is .None
+
+    let raw6 = [0u8; 28]
+    raw6[0] = 10u8
+    raw6[1] = 0u8
+    raw6[2] = 0x01u8
+    raw6[3] = 0xbbu8
+    raw6[8] = 0x20u8
+    raw6[9] = 0x01u8
+    raw6[10] = 0x0du8
+    raw6[11] = 0xb8u8
+    raw6[23] = 0x01u8
+    let .Some(got6) = decode_original_v6(raw6) else { assert false; return }
+    assert got6.port() == 443
+    assert got6.text() == "[2001:db8::1]:443"
+    raw6[0] = 2u8
+    assert decode_original_v6(raw6) is .None
+    let short6 = [0u8; 16]
+    assert decode_original_v6(short6) is .None
 }
 
 /// The peer address of an accepted socket.

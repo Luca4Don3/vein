@@ -33,8 +33,9 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
   - SOCKS5: `CONNECT` and `UDP ASSOCIATE` (`CMD=3`, with Fake-IP reverse lookup
     and `NETWORK=udp` rule matching) for IPv4, IPv6 and domain targets; optional
     RFC 1929 user/pass authentication. UDP is relayed by `direct`, upstream
-    `socks5` (`UDP ASSOCIATE`), and Shadowsocks AEAD-1; flows routed to an
-    outbound without UDP support are dropped (fail closed), never sent directly.
+    `socks5` (`UDP ASSOCIATE`), Shadowsocks AEAD-1, and Shadowsocks 2022
+    `2022-blake3-chacha20-poly1305`; flows routed to an outbound without UDP
+    support are dropped (fail closed), never sent directly.
   - `redirect` / `tproxy`: Linux transparent listeners. `redirect` reads the
     original destination with `SO_ORIGINAL_DST`; `tproxy` creates an
     `IP_TRANSPARENT` listener and reads the original destination with
@@ -98,7 +99,8 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
     `GET /providers/proxies`, `GET /providers/rules`,
     `GET/DELETE /connections` (RFC3339 `start` plus numeric `start_ms`),
     `DELETE /connections/:id`,
-    `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
+    `GET /traffic`, `GET /memory`, `GET /dns/query`, `POST /cache/dns/flush`,
+    `POST /cache/fakeip/flush`.
   - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
     `GET /memory`, and `GET /logs` (real-time structured log stream with
     `?level=`, plus REST `GET /logs`).
@@ -252,8 +254,11 @@ synchronous, so a slow remote server can briefly delay other traffic.
 
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at
-`GET /providers/proxies`. A group can pull a provider's proxies with
-`use: [provider-name]`; explicit `proxies` and provider members are merged.
+`GET /providers/proxies` (including parsed `subscription-userinfo` headers as
+`subscriptionInfo` when returned by the remote server) with manual refresh on
+`PUT /providers/proxies/:name` (and `PUT /providers/rules/:name` for rule
+providers). A group can pull a provider's proxies with `use: [provider-name]`;
+explicit `proxies` and provider members are merged.
 For remote providers `path` is an optional local cache with offline fallback.
 Remote fetches happen during config load and hot reload, then are refreshed when
 `interval` in YAML (`interval_s` in JSON) elapses, in seconds; the default is
@@ -262,7 +267,7 @@ reload path with the current config file, so it rebuilds outbounds, groups,
 rules and DNS tables while keeping the previous config if loading or fetching
 fails; rule-provider due times are preserved. Fetches are synchronous, so a
 slow remote provider can delay startup or briefly pause the event loop.
-Subscription metadata and provider health checks remain future work.
+Provider health checks remain future work.
 
 ### Rule semantics
 
@@ -289,20 +294,25 @@ documented no-op because resolution-before-routing never happens.
 | `src_port` | Client source port or `lo-hi` range. |
 | `in_name` / `in_type` | Inbound name or kind (`mixed`, `http`, ...). |
 | `network` | `tcp` or `udp` (TCP rules also apply to the initial handshake). |
+| `process_name` | Local Linux client process name (`PROCESS-NAME`), resolved lazily via `/proc/net/{tcp,tcp6,udp,udp6}` and `/proc/<pid>/comm` only when configured. |
 | `rule_set` | Name of a `rule_providers` entry. |
 | `match` | Always matches; normally the last rule. |
 
-`geoip` values name entries in the top-level `geoip` map. Each file is a list
-of CIDRs, one per line; `#` comments and blank lines are ignored. The files are
-re-read on `SIGHUP` / `PUT /configs`. The bundled `geoip/cn.txt` is a
-placeholder; supply a real list for production-like use.
+`geoip` values name entries in the top-level `geoip` map. Each file is either a
+plain-text list of CIDRs (one per line; `#` comments and blank lines are
+ignored) or a v2fly-style `geoip.dat` protobuf file (auto-detected by `.dat`
+suffix; all country codes inside the file are loaded into the `IpSet` lookup
+tables). The files are re-read on `SIGHUP` / `PUT /configs`. The bundled
+`geoip/cn.txt` is a placeholder; supply a real list or `geoip.dat` for
+production-like use.
 
 `geosite` values name categories from files in the top-level `geosite` map
 (each file is a v2fly-style `geosite.dat` protobuf containing one or more
 GeoSite entries; all categories in a configured file are loaded). Rule values
-are case-insensitive and matched against the destination host only when the
-client supplied a domain. Domain attributes in geosite entries are currently
-ignored. Files are re-read on `SIGHUP` / `PUT /configs`.
+are case-insensitive, support optional `@attr` / `@!attr` domain attribute
+filters (e.g. `GEOSITE,google@cn` or `GEOSITE,google@!cn`), and are matched
+against the destination host only when the client supplied a domain. Files are
+re-read on `SIGHUP` / `PUT /configs`.
 
 ### DNS fields
 
@@ -434,15 +444,17 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
   `direct` and Shadowsocks AEAD-1. Flows routed to `socks5`, `http`, `vless`,
   `trojan` or SS2022 are dropped (fail closed) instead of being sent directly; TPROXY UDP,
   upstream SOCKS5 UDP and a userspace TUN/TCP stack are future work.
-- Transparent original-destination decoding is IPv4-only. `redirect` is the
-  tested mode; `tproxy` is implemented but needs CAP_NET_ADMIN and an IPv4
-  policy-routing setup.
+- Transparent original-destination decoding supports both IPv4 (`SO_ORIGINAL_DST`
+  / `IP_TRANSPARENT`) and IPv6 (`IP6T_SO_ORIGINAL_DST` / `IPV6_TRANSPARENT`).
+  `redirect` is the tested mode; `tproxy` requires CAP_NET_ADMIN and policy
+  routing. TPROXY UDP remains future work.
 - Direct outbound dials resolve names with blocking `std.sys.Dns`, so one slow
   lookup can pause the single event loop. Proxied domains avoid this by
   delegating resolution to the upstream.
-- Secure DNS upstreams (DoT/DoH) are synchronous and block the event loop for
-  up to `timeouts.dns_ms`; UDP upstreams remain non-blocking. There is no DoQ
-  (DNS-over-QUIC), per-rule CA, or DoH GET support yet.
+- Secure DNS upstreams (DoT, DoH POST via `https://`, and RFC 8484 DoH GET via
+  `https-get://`, with global `dns.ca` or per-rule `ca`) are synchronous and
+  block the event loop for up to `timeouts.dns_ms`; UDP upstreams remain
+  non-blocking. DoQ (DNS-over-QUIC) remains future work.
 - `log_level` controls stderr output; every entry is also kept in a bounded
   in-memory ring for `/logs` (REST and WS, with `?level=`). `/stats` remains the
   live counter view.

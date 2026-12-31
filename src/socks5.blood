@@ -112,6 +112,9 @@ pub fn parse_request(buf: [u8]) -> RequestResult {
             consumed: 22,
         })
     } else if atyp == 3 {
+        if buf.len() < 5 {
+            return .NeedMore
+        }
         let n = buf[4].to_u64()
         if n == 0 {
             return .Bad

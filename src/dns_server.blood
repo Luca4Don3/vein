@@ -3,11 +3,12 @@ namespace vein
 
 pub const DNS_TOKEN_BASE: u64 = 1 << 62
 
-/// One DNS upstream: UDP, DNS-over-TLS, or DNS-over-HTTPS (POST).
+/// One DNS upstream: UDP, DNS-over-TLS, DNS-over-HTTPS (POST), or DNS-over-HTTPS (GET).
 pub enum DnsUpstream {
     Udp { addr: std.sys.SocketAddr }
     Tls { host: str, port: u16 }
     Https { host: str, port: u16, path: str }
+    HttpsGet { host: str, port: u16, path: str }
 }
 
 pub fn DnsUpstream.label(u: DnsUpstream) -> str {
@@ -15,11 +16,12 @@ pub fn DnsUpstream.label(u: DnsUpstream) -> str {
         .Udp { addr } => addr.text(),
         .Tls { host, port } => "tls://${host}:${port}",
         .Https { host, port, path } => "https://${host}:${port}${path}",
+        .HttpsGet { host, port, path } => "https-get://${host}:${port}${path}",
     }
 }
 
 /// Parse a configured DNS upstream: `ip:port`, `udp://ip[:port]`, `tls://host[:port]`
-/// (default 853), or `https://host[:port]/path` (default 443, /dns-query).
+/// (default 853), `https://host[:port]/path` (DoH POST), or `https-get://host[:port]/path` (DoH GET).
 pub fn parse_dns_upstream(text: str) -> Option<DnsUpstream> {
     let s = text.trim()
     if s.len() == 0 {
@@ -31,6 +33,13 @@ pub fn parse_dns_upstream(text: str) -> Option<DnsUpstream> {
             return .None
         }
         return .Some(.Tls { host: ascii_lower(pair.0), port: pair.1 })
+    }
+    if starts_with_ignore_ascii(s, "https-get://") {
+        let .Some(parts) = parse_fetch_url("https://${s[12..]}") else { return .None }
+        if parts.0 != "https" {
+            return .None
+        }
+        return .Some(.HttpsGet { host: ascii_lower(parts.1), port: parts.2, path: parts.3 })
     }
     if starts_with_ignore_ascii(s, "https://") {
         let .Some(parts) = parse_fetch_url(s) else { return .None }
@@ -52,6 +61,7 @@ pub struct DnsSplit {
     pub kind: RuleKind,
     pub value: str,
     pub server: DnsUpstream,
+    pub ca: str,
 }
 
 pub struct CachedDns {
@@ -65,6 +75,7 @@ pub struct PendingDns {
     pub client_id: u16,
     pub upstream: i32,
     pub candidates: Vec<DnsUpstream>,
+    pub ca: str,
     pub server_idx: u64,
     pub key: str,
     pub query: Vec<u8>,
@@ -121,6 +132,12 @@ pub fn FakeIpPool.build(enabled: bool, range_text: str, filters_raw: Vec<str>) -
         host_to_ip: Map.new(),
         filters: filters,
     }
+}
+
+pub fn FakeIpPool.flush(mut p: FakeIpPool) {
+    p.ip_to_host.clear()
+    p.host_to_ip.clear()
+    p.next_offset = 2
 }
 
 pub fn FakeIpPool.is_filtered(p: FakeIpPool, host: str) -> bool {
@@ -204,7 +221,7 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
         let kind = ascii_lower(r.kind.trim().replace("-", "_"))
         let k: RuleKind = if kind == "domain" { .Domain } else if kind == "domain_suffix" { .DomainSuffix } else if kind == "domain_keyword" { .DomainKeyword } else if kind == "domain_wildcard" { .DomainWildcard } else { fail ConfigError { msg: "unsupported DNS rule: ${r.kind}" } }
         let .Some(up) = parse_dns_upstream(r.server) else { fail ConfigError { msg: "bad DNS rule server: ${r.server}" } }
-        splits.push(DnsSplit { kind: k, value: ascii_lower(r.value.trim()), server: up })
+        splits.push(DnsSplit { kind: k, value: ascii_lower(r.value.trim()), server: up, ca: r.ca.trim().clone() })
     }
     let hosts: Map<str, str> = Map.new()
     for k in cfg.hosts.keys_view() {
@@ -257,6 +274,19 @@ pub fn DnsService.flush_cache(mut d: DnsService) {
     d.cache.clear()
 }
 
+pub fn DnsService.flush_fakeip(mut d: DnsService) {
+    d.fake_ip.flush()
+}
+
+test "fake ip pool flush clears mappings and resets offset" {
+    let pool = FakeIpPool.build(true, "198.18.0.1/16", [])?
+    let ip1 = pool.alloc("a.example")
+    assert pool.lookup(.V4(ip1)) is .Some(_)
+    pool.flush()
+    assert pool.lookup(.V4(ip1)) is .None
+    assert pool.next_offset == 2
+}
+
 pub fn DnsService.close(mut d: DnsService) needs { std.sys.Net } {
     if d.fd >= 0 {
         std.sys.Net.close_quiet(std.os.from_raw(d.fd))
@@ -272,7 +302,7 @@ pub fn DnsService.close(mut d: DnsService) needs { std.sys.Net } {
     }
 }
 
-pub fn DnsService.candidates(d: DnsService, name: str) -> Vec<DnsUpstream> {
+pub fn DnsService.candidates_with_ca(d: DnsService, name: str) -> (Vec<DnsUpstream>, str) {
     for s in d.splits {
         let hit = match s.kind {
             .Domain => name == s.value,
@@ -282,10 +312,15 @@ pub fn DnsService.candidates(d: DnsService, name: str) -> Vec<DnsUpstream> {
             _ => false,
         }
         if hit {
-            return [s.server.clone()]
+            let ca = if s.ca.len() > 0 { s.ca.clone() } else { d.ca.clone() }
+            return ([s.server.clone()], ca)
         }
     }
-    d.servers.clone()
+    (d.servers.clone(), d.ca.clone())
+}
+
+pub fn DnsService.candidates(d: DnsService, name: str) -> Vec<DnsUpstream> {
+    d.candidates_with_ca(name).0
 }
 
 priv fn DnsService.choose(d: DnsService, name: str) -> Option<DnsUpstream> {
@@ -366,7 +401,7 @@ priv fn dispatch_upstream(mut d: DnsService, mut poll: std.sys.Poller, client: O
     if answer_sync(mut d, data, now) is .Some(ans) {
         return .Some(ans)
     }
-    let cands = d.candidates(q.name)
+    let (cands, eff_ca) = d.candidates_with_ca(q.name)
     if cands.len() == 0 {
         return .Some(build_error(data, 2))
     }
@@ -408,6 +443,7 @@ priv fn dispatch_upstream(mut d: DnsService, mut poll: std.sys.Poller, client: O
                     client_id: q.id,
                     upstream: ufd,
                     candidates: cands.clone(),
+                    ca: eff_ca.clone(),
                     server_idx: idx,
                     key: key.clone(),
                     query: qcopy,
@@ -418,7 +454,7 @@ priv fn dispatch_upstream(mut d: DnsService, mut poll: std.sys.Poller, client: O
             _ => {
                 let qvec: Vec<u8> = []
                 qvec.push_bytes(data)
-                if query_secure_dns(server, qvec, d.ca.clone(), d.timeout_ms) is .Some(resp) {
+                if query_secure_dns(server, qvec, eff_ca.clone(), d.timeout_ms) is .Some(resp) {
                     if d.cache_enabled {
                         let ttl_ms = response_min_ttl_ms(resp)
                         if ttl_ms > 0 {
@@ -529,6 +565,7 @@ pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) -> Vec<(u64
                         client_id: p.client_id,
                         upstream: ufd,
                         candidates: p.candidates.clone(),
+                        ca: p.ca.clone(),
                         server_idx: next_idx,
                         key: p.key.clone(),
                         query: p.query.clone(),
@@ -538,7 +575,7 @@ pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) -> Vec<(u64
                     break
                 },
                 _ => {
-                    if query_secure_dns(server, p.query.clone(), d.ca.clone(), d.timeout_ms) is .Some(resp) {
+                    if query_secure_dns(server, p.query.clone(), p.ca.clone(), d.timeout_ms) is .Some(resp) {
                         if d.cache_enabled {
                             let ttl_ms = response_min_ttl_ms(resp)
                             if ttl_ms > 0 {
@@ -576,7 +613,7 @@ test "dns split selection" {
     let d = DnsService {
         fd: -1,
         servers: [.Udp { addr: s1 }],
-        splits: [DnsSplit { kind: .DomainSuffix, value: "example.com", server: .Udp { addr: s2 } }],
+        splits: [DnsSplit { kind: .DomainSuffix, value: "example.com", server: .Udp { addr: s2 }, ca: "/tmp/rule-ca.pem" }],
         hosts: Map.new(),
         cache: Map.new(),
         pending: Map.new(),

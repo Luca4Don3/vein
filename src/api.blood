@@ -440,7 +440,26 @@ priv fn providers_proxies_json(srv: Server) -> str {
             json_escape(mut out, pname)
             out.push_str(":{\"name\":")
             json_escape(mut out, pname)
-            out.push_str(",\"type\":\"Proxy\",\"vehicleType\":\"File\",\"proxies\":[")
+            let vehicle = if find_proxy_provider_cfg(srv.cfg, pname) is .Some(pcfg) {
+                let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { pcfg.kind.trim() })
+                if kind == "http" || kind == "https" { "HTTP" } else { "File" }
+            } else {
+                "File"
+            }
+            out.push_str(",\"type\":\"Proxy\",\"vehicleType\":")
+            json_escape(mut out, vehicle)
+            if srv.cfg.proxy_provider_subinfo.get_cloned(pname) is .Some(si) {
+                out.push_str(",\"subscriptionInfo\":{\"Upload\":")
+                out.push_u64(si.upload)
+                out.push_str(",\"Download\":")
+                out.push_u64(si.download)
+                out.push_str(",\"Total\":")
+                out.push_u64(si.total)
+                out.push_str(",\"Expire\":")
+                out.push_u64(si.expire)
+                out.push_byte('}')
+            }
+            out.push_str(",\"proxies\":[")
             let pfirst = true
             for mname in members {
                 if find_outbound(srv.outbounds, mname) is .Some(ob) {
@@ -459,6 +478,26 @@ priv fn providers_proxies_json(srv: Server) -> str {
     }
     out.push_str("}}")
     out.into_str_lossy()
+}
+
+priv fn find_proxy_provider_cfg(cfg: Config, target: str) -> Option<ProxyProviderCfg> {
+    let want = ascii_lower(target)
+    for k in cfg.proxy_providers.keys_view() {
+        if ascii_lower(k) == want {
+            return cfg.proxy_providers.get_cloned(k)
+        }
+    }
+    .None
+}
+
+priv fn find_rule_provider_cfg(cfg: Config, target: str) -> Option<RuleProviderCfg> {
+    let want = ascii_lower(target)
+    for k in cfg.rule_providers.keys_view() {
+        if ascii_lower(k) == want {
+            return cfg.rule_providers.get_cloned(k)
+        }
+    }
+    .None
 }
 
 priv fn providers_rules_json(srv: Server) -> str {
@@ -671,7 +710,7 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
         if parse_dns_upstream(r.server) is .Some(up) {
             let k = ascii_lower(r.kind.trim().replace("-", "_"))
             let rk = if k == "domain" { RuleKind.Domain } else if k == "domain_keyword" { RuleKind.DomainKeyword } else if k == "domain_wildcard" { RuleKind.DomainWildcard } else { RuleKind.DomainSuffix }
-            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: up })
+            new_splits.push(DnsSplit { kind: rk, value: ascii_lower(r.value.trim()), server: up, ca: r.ca.trim().clone() })
         }
     }
     let new_hosts: Map<str, str> = Map.new()
@@ -774,8 +813,65 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     if method == "GET" && path == "/providers/proxies" {
         return http_reply(mut s, 200, "OK", providers_proxies_json(srv))
     }
+    if method == "PUT" && path.starts_with("/providers/proxies/") {
+        let name = url_decode(path[19..])
+        if find_proxy_provider_cfg(srv.cfg, name) is .None {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy provider not found\"}")
+        }
+        if srv.config_path.len() == 0 {
+            return http_reply(mut s, 400, "Bad Request", "{\"message\":\"no config path configured\"}")
+        }
+        let rule_due_before = srv.rule_provider_due.clone()
+        match reload_config(mut srv, srv.config_path.clone()) {
+            .Ok(()) => {
+                for rname in rule_due_before.keys_view() {
+                    if srv.rule_provider_due.contains(rname) {
+                        let due = rule_due_before.get_cloned(rname) ?? 0
+                        srv.rule_provider_due.insert(rname.clone(), due)
+                    }
+                }
+                return http_reply(mut s, 204, "No Content", "")
+            },
+            .Err(msg) => {
+                let err_out = std.bytes.Bytes.with_capacity(msg.len() + 20)
+                err_out.push_str("{\"message\":")
+                json_escape(mut err_out, msg)
+                err_out.push_byte('}')
+                return http_reply(mut s, 500, "Internal Server Error", err_out.into_str_lossy())
+            },
+        }
+    }
     if method == "GET" && path == "/providers/rules" {
         return http_reply(mut s, 200, "OK", providers_rules_json(srv))
+    }
+    if method == "PUT" && path.starts_with("/providers/rules/") {
+        let name = url_decode(path[17..])
+        let .Some(pcfg) = find_rule_provider_cfg(srv.cfg, name) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"rule provider not found\"}")
+        }
+        let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { "file" })
+        let text_opt: Option<str> = if kind == "http" || kind == "https" {
+            fetch_text_cached(pcfg.url, pcfg.ca, pcfg.path.trim())
+        } else {
+            try { .Some(std.sys.Fs.read_text(pcfg.path)?) } catch { _ => .None }
+        }
+        let .Some(text) = text_opt else {
+            return http_reply(mut s, 500, "Internal Server Error", "{\"message\":\"failed to load rule provider\"}")
+        }
+        let parsed: Option<RuleProviderData> = try {
+            .Some(parse_rule_provider(pcfg.behavior, text, srv.raw_geo)?)
+        } catch {
+            ConfigError { .. } => .None,
+        }
+        let .Some(data) = parsed else {
+            return http_reply(mut s, 500, "Internal Server Error", "{\"message\":\"failed to parse rule provider\"}")
+        }
+        let key = ascii_lower(name)
+        srv.rules.providers.insert(key.clone(), data)
+        if pcfg.interval_s > 0 {
+            srv.rule_provider_due.insert(key, now_ms() + pcfg.interval_s * 1000)
+        }
+        return http_reply(mut s, 204, "No Content", "")
     }
     if method == "GET" && path == "/configs" {
         return http_reply(mut s, 200, "OK", configs_json(srv))
@@ -914,9 +1010,106 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if (method == "POST" || method == "DELETE") && path == "/cache/dns/flush" {
         srv.dns.flush_cache()
+        srv.resolve_cache.clear()
         return http_reply(mut s, 204, "No Content", "")
     }
+    if (method == "POST" || method == "DELETE") && path == "/cache/fakeip/flush" {
+        srv.dns.flush_fakeip()
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if method == "GET" && path == "/dns/query" {
+        let (code, reason, body) = handle_dns_query_api(srv, query)
+        return http_reply(mut s, code, reason, body)
+    }
     http_reply(mut s, 404, "Not Found", "{\"message\":\"not found\"}")
+}
+
+priv fn dns_query_json(name: str, qtype: u16, answers: Vec<str>) -> str {
+    let status: u64 = if answers.len() > 0 { 0 } else { 3 }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"Status\":")
+    out.push_u64(status)
+    out.push_str(",\"TC\":false,\"RD\":true,\"RA\":true,\"AD\":false,\"CD\":false,\"Question\":[{\"Name\":")
+    json_escape(mut out, "${name}.")
+    out.push_str(",\"Qtype\":")
+    out.push_u64(qtype.to_u64())
+    out.push_str(",\"Qclass\":1}]")
+    if answers.len() > 0 {
+        out.push_str(",\"Answer\":[")
+        let first = true
+        for ip in answers {
+            if !first { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            json_escape(mut out, "${name}.")
+            out.push_str(",\"type\":")
+            out.push_u64(qtype.to_u64())
+            out.push_str(",\"TTL\":60,\"data\":")
+            json_escape(mut out, ip)
+            out.push_byte('}')
+            first = false
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn resolve_dns_query(srv: Server, name: str, want_v6: bool) -> Vec<str> needs { std.sys.Dns } {
+    let out: Vec<str> = []
+    let low = ascii_lower(name.trim())
+    if low.len() == 0 {
+        return out
+    }
+    if srv.dns.hosts.get_view(low) is .Some(hval) {
+        if parse_ip(hval) is .Some(ip) {
+            let is_v6 = ip is .V6(_)
+            if is_v6 == want_v6 {
+                out.push(ip.text())
+                return out
+            }
+        }
+    }
+    let resolved = try { std.sys.Dns.resolve(low)? } catch { _ => [] }
+    for text in resolved {
+        if parse_ip(text) is .Some(ip) {
+            let is_v6 = ip is .V6(_)
+            if is_v6 == want_v6 && !out.contains(ip.text()) {
+                out.push(ip.text())
+            }
+        }
+    }
+    out
+}
+
+priv fn handle_dns_query_api(srv: Server, query: str) -> (u16, str, str) needs { std.sys.Dns } {
+    let .Some(raw_name) = query_param_str(query, "name") else {
+        return (400, "Bad Request", "{\"message\":\"missing name parameter\"}")
+    }
+    let name = ascii_lower(raw_name.trim())
+    if name.len() == 0 {
+        return (400, "Bad Request", "{\"message\":\"empty name parameter\"}")
+    }
+    let type_str = ascii_lower((query_param_str(query, "type") ?? "A").trim())
+    let (qtype, want_v6) = if type_str == "aaaa" || type_str == "28" {
+        (28u16, true)
+    } else if type_str == "a" || type_str == "1" || type_str.len() == 0 {
+        (1u16, false)
+    } else {
+        return (400, "Bad Request", "{\"message\":\"unsupported dns query type\"}")
+    }
+    let answers = resolve_dns_query(srv, name, want_v6)
+    (200, "OK", dns_query_json(name, qtype, answers))
+}
+
+test "dns_query_json formats Mihomo DoH-style JSON response" {
+    let ok = dns_query_json("example.com", 1, ["93.184.216.34"])
+    assert ok.contains("\"Status\":0")
+    assert ok.contains("\"Qtype\":1")
+    assert ok.contains("\"data\":\"93.184.216.34\"")
+    let nx = dns_query_json("missing.invalid", 28, [])
+    assert nx.contains("\"Status\":3")
+    assert nx.contains("\"Qtype\":28")
+    assert !nx.contains("\"Answer\"")
 }
 
 test "url_decode handles percent-encoding" {

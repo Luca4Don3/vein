@@ -70,6 +70,53 @@ pub struct TuiLogs {
     pub logs: Vec<TuiLog> = []
 }
 
+@derive(std.Json)
+pub struct TuiSubInfo {
+    pub Upload: u64 = 0
+    pub Download: u64 = 0
+    pub Total: u64 = 0
+    pub Expire: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TuiProviderMember {
+    pub name: str = ""
+    pub type: str = ""
+}
+
+@derive(std.Json)
+pub struct TuiProxyProvider {
+    pub name: str = ""
+    pub vehicleType: str = ""
+    pub proxies: Vec<TuiProviderMember> = []
+    pub subscriptionInfo: TuiSubInfo = TuiSubInfo {}
+}
+
+@derive(std.Json)
+pub struct TuiProxyProviders {
+    pub providers: Map<str, TuiProxyProvider> = Map.new()
+}
+
+@derive(std.Json)
+pub struct TuiRuleProvider {
+    pub name: str = ""
+    pub vehicleType: str = ""
+    pub behavior: str = ""
+    pub ruleCount: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TuiRuleProviders {
+    pub providers: Map<str, TuiRuleProvider> = Map.new()
+}
+
+pub struct TuiProviderRow {
+    pub name: str
+    pub is_proxy: bool
+    pub vehicle: str
+    pub detail: str
+}
+
 pub struct TuiState {
     pub api: str
     pub secret: str
@@ -82,6 +129,7 @@ pub struct TuiState {
     pub rules: Vec<TuiRule>
     pub conns: Vec<TuiConn>
     pub logs: Vec<TuiLog>
+    pub providers: Vec<TuiProviderRow>
     pub message: str
     pub cols: u64
     pub rows: u64
@@ -102,6 +150,7 @@ pub fn TuiState.new(api: str, secret: str) -> TuiState {
         rules: [],
         conns: [],
         logs: [],
+        providers: [],
         message: "",
         cols: 100u64,
         rows: 32u64,
@@ -253,6 +302,40 @@ priv fn refresh(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
         let parsed = std.json.decode<TuiLogs>(body) ?? TuiLogs {}
         st.logs = parsed.logs
     }
+    let rows: Vec<TuiProviderRow> = []
+    if api_get(st.api, st.secret, "/providers/proxies") is .Some(body) {
+        let parsed = std.json.decode<TuiProxyProviders>(body) ?? TuiProxyProviders {}
+        for k in parsed.providers.keys_view() {
+            if parsed.providers.get_cloned(k) is .Some(pp) {
+                let quota = if pp.subscriptionInfo.Total > 0 {
+                    let used = pp.subscriptionInfo.Upload + pp.subscriptionInfo.Download
+                    "  quota=${tui_human(used)}/${tui_human(pp.subscriptionInfo.Total)}"
+                } else {
+                    ""
+                }
+                rows.push(TuiProviderRow {
+                    name: if pp.name.len() > 0 { pp.name.clone() } else { k.clone() },
+                    is_proxy: true,
+                    vehicle: pp.vehicleType.clone(),
+                    detail: "${pp.proxies.len()} proxies${quota}",
+                })
+            }
+        }
+    }
+    if api_get(st.api, st.secret, "/providers/rules") is .Some(body) {
+        let parsed = std.json.decode<TuiRuleProviders>(body) ?? TuiRuleProviders {}
+        for k in parsed.providers.keys_view() {
+            if parsed.providers.get_cloned(k) is .Some(rp) {
+                rows.push(TuiProviderRow {
+                    name: if rp.name.len() > 0 { rp.name.clone() } else { k.clone() },
+                    is_proxy: false,
+                    vehicle: rp.vehicleType.clone(),
+                    detail: "${rp.ruleCount} rules (${rp.behavior})",
+                })
+            }
+        }
+    }
+    st.providers = rows
     st.force = false
 }
 
@@ -268,6 +351,15 @@ priv fn find_member(p: TuiProxy, name: str) -> Option<u64> {
 }
 
 priv fn action_enter(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    if st.tab == 5 {
+        if st.sel >= st.providers.len() { return }
+        let row = st.providers[st.sel]
+        let base = if row.is_proxy { "/providers/proxies/" } else { "/providers/rules/" }
+        let ok = api_ok(st.api, st.secret, "PUT", "${base}${tui_url_encode(row.name.clone())}", "")
+        st.message = if ok { "refreshed provider ${row.name}" } else { "provider refresh failed" }
+        st.force = true
+        return
+    }
     if st.tab != 1 { return }
     let .Some(name) = selected_name(st) else { return }
     let .Some(p) = st.proxies.get_cloned(name) else { return }
@@ -304,11 +396,12 @@ priv fn action_delete(mut st: TuiState, all: bool) needs { std.sys.Net, std.sys.
 
 priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns } {
     if key == 'q' { st.quit = true; return }
-    if key == 9 { st.tab = (st.tab + 1u8) % 5u8; st.sel = 0; st.force = true; return }
-    if key >= '1' && key <= '5' { st.tab = key - '1'; st.sel = 0; st.force = true; return }
+    if key == 9 { st.tab = (st.tab + 1u8) % 6u8; st.sel = 0; st.force = true; return }
+    if key >= '1' && key <= '6' { st.tab = key - '1'; st.sel = 0; st.force = true; return }
     if key == 'j' { st.sel += 1; st.force = true; return }
     if key == 'k' { if st.sel > 0 { st.sel -= 1 }; st.force = true; return }
     if key == 'r' { st.force = true; return }
+    if key == 'u' && st.tab == 5 { action_enter(mut st); return }
     if key == 'm' { action_mode(mut st); return }
     if key == 13 || key == 10 { action_enter(mut st); return }
     if key == 'd' { action_delete(mut st, false); return }
@@ -320,14 +413,14 @@ priv fn render(st: TuiState) -> Vec<str> {
     let w = st.cols
     let head = "vein TUI  api=${st.api}  mode=${st.mode}  active=${st.stats.active}  up/down=${tui_human(st.stats.up_bytes)}/${tui_human(st.stats.down_bytes)}"
     lines.push(tui_fit(head, w))
-    let tabs = "1 Overview  2 Proxies  3 Connections  4 Rules  5 Logs"
+    let tabs = "1 Overview  2 Proxies  3 Connections  4 Rules  5 Logs  6 Providers"
     let tnum = (st.tab + 1u8).to_u64()
     lines.push(tui_fit("[${tnum}] ${tabs}", w))
     let body_rows = if st.rows > 4 { st.rows - 3 } else { 1 }
     if st.tab == 0 {
         lines.push("accepted=${st.stats.accepted} rejected=${st.stats.rejected} failed=${st.stats.failed}")
-        lines.push("proxy groups/nodes=${st.proxy_names.len()}  rules=${st.rules.len()}  connections=${st.conns.len()}")
-        lines.push("use 2/3/4/5 to inspect; Tab cycles; m switches mode; q quits")
+        lines.push("proxy groups/nodes=${st.proxy_names.len()}  rules=${st.rules.len()}  connections=${st.conns.len()}  providers=${st.providers.len()}")
+        lines.push("use 2/3/4/5/6 to inspect; Tab cycles; m switches mode; q quits")
     } else if st.tab == 1 {
         for i in 0..st.proxy_names.len() {
             if lines.len() >= body_rows + 2 { break }
@@ -355,16 +448,26 @@ priv fn render(st: TuiState) -> Vec<str> {
             let line = "${r.type},${r.payload} -> ${r.proxy}"
             lines.push(tui_fit(line, w))
         }
-    } else {
+    } else if st.tab == 4 {
         let start = if st.logs.len() > body_rows { st.logs.len() - body_rows } else { 0 }
         for i in start..st.logs.len() {
             if lines.len() >= body_rows + 2 { break }
             let l = st.logs[i]
             lines.push(tui_fit("[${l.type}] ${l.payload}", w))
         }
+    } else {
+        for i in 0..st.providers.len() {
+            if lines.len() >= body_rows + 2 { break }
+            let p = st.providers[i]
+            let mark = if i == st.sel { ">" } else { " " }
+            let kind = if p.is_proxy { "Proxy" } else { "Rule" }
+            let line = "${mark} ${p.name} [${kind}/${p.vehicle}] ${p.detail}"
+            lines.push(tui_fit(line, w))
+        }
+        if st.providers.len() == 0 { lines.push("(no proxy or rule providers configured)") }
     }
     while lines.len() < st.rows - 1 { lines.push("") }
-    lines.push(tui_fit("q quit | Tab/1-5 tabs | j/k move | Enter select | d/D close | m mode | r refresh  ${st.message}", w))
+    lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | d/D close | m mode | r refresh  ${st.message}", w))
     lines
 }
 
@@ -390,7 +493,7 @@ pub fn run_tui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys
     st.rows = rows
     if dump && args.len() > 3 {
         st.tab = (std.num.parse_u64(args[3]) ?? 0).to_u8()
-        if st.tab > 4u8 { st.tab = 4u8 }
+        if st.tab > 5u8 { st.tab = 5u8 }
     }
     refresh(mut st)
     if dump {
@@ -444,4 +547,28 @@ pub fn run_tui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys
     let _ = std.os.into_raw(move in_fd)
     std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?25h\x1b[?1049l")) ?? ()
     0
+}
+
+test "tui decodes providers with subscriptionInfo and renders Providers tab" {
+    let pjson = r#"{"providers":{"airport":{"name":"airport","vehicleType":"HTTP","proxies":[{"name":"hk1","type":"Shadowsocks"}],"subscriptionInfo":{"Upload":1024,"Download":2048,"Total":1048576,"Expire":1893456000}}}}"#
+    let pp = std.json.decode<TuiProxyProviders>(pjson) ?? TuiProxyProviders {}
+    let .Some(ap) = pp.providers.get_cloned("airport") else { assert false; return }
+    assert ap.vehicleType == "HTTP" && ap.proxies.len() == 1 && ap.subscriptionInfo.Total == 1048576
+
+    let rjson = r#"{"providers":{"ads":{"name":"ads","vehicleType":"File","behavior":"domain","ruleCount":42}}}"#
+    let rp = std.json.decode<TuiRuleProviders>(rjson) ?? TuiRuleProviders {}
+    let .Some(ad) = rp.providers.get_cloned("ads") else { assert false; return }
+    assert ad.ruleCount == 42 && ad.behavior == "domain"
+
+    let st = TuiState.new("127.0.0.1:9090", "")
+    st.tab = 5u8
+    st.providers = [
+        TuiProviderRow { name: "airport", is_proxy: true, vehicle: "HTTP", detail: "1 proxies  quota=3K/1M" },
+        TuiProviderRow { name: "ads", is_proxy: false, vehicle: "File", detail: "42 rules (domain)" },
+    ]
+    let out = render(st)
+    assert out.len() >= 4
+    assert out[1].contains("6 Providers")
+    assert out[2].contains("airport [Proxy/HTTP]")
+    assert out[3].contains("ads [Rule/File]")
 }

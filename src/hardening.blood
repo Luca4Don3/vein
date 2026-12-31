@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+priv const PR_GET_DUMPABLE: i32 = 3
+priv const PR_SET_DUMPABLE: i32 = 4
+
+extern service LinuxPrctl {
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
+}
+
+/// Disable core dumps and non-root ptrace attachment via `prctl(PR_SET_DUMPABLE, 0)`.
+/// Keeps active session keys and config credentials out of crash dumps.
+pub fn disable_core_dumps() -> bool needs { LinuxPrctl } {
+    LinuxPrctl.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+}
+
+/// Query current dumpable flag via `prctl(PR_GET_DUMPABLE)`.
+pub fn is_dumpable() -> bool needs { LinuxPrctl } {
+    LinuxPrctl.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0
+}
+
+test "prctl PR_SET_DUMPABLE disables core dumps" {
+    provide { LinuxPrctl } {
+        assert disable_core_dumps()
+        assert !is_dumpable()
+    }
+}
