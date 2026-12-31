@@ -453,6 +453,7 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
                 src_port: s.src_port,
                 in_name: s.in_name.clone(),
                 in_type: s.in_kind.name(),
+                in_user: s.authed_user.clone(),
                 network: "tcp",
                 process_name: pname,
             })
@@ -529,13 +530,14 @@ pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session
                     .Bad => return false,
                     .Ok(up) => {
                         s.inbuf.consume(up.consumed)
-                        let good = up.user == s.auth_user && up.pass == s.auth_pass
+                        let good = ct_eq(up.user, s.auth_user) && ct_eq(up.pass, s.auth_pass)
                         s.to_client.push_bytes(userpass_reply(good))
                         if !good {
                             s.close_after_flush = true
                             s.phase = .Closing
                             return true
                         }
+                        s.authed_user = up.user.clone()
                         s.phase = .SocksRequest
                         continue
                     },
@@ -589,6 +591,7 @@ pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session
                                 s.phase = .Closing
                                 return true
                             }
+                            s.authed_user = s.auth_user.clone()
                         }
                         let host = req.host.clone()
                         let port = req.port

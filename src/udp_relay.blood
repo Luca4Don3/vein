@@ -201,6 +201,7 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                             src_port: s.src_port,
                             in_name: s.in_name.clone(),
                             in_type: s.in_kind.name(),
+                            in_user: s.authed_user.clone(),
                             network: "udp",
                             process_name: pname,
                         })

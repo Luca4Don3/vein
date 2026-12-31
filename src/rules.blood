@@ -212,6 +212,7 @@ pub enum RuleKind {
     SrcPort
     InName
     InType
+    InUser
     Network
     ProcessName
     RuleSetRef
@@ -236,6 +237,7 @@ pub fn RuleKind.name(k: RuleKind) -> str {
         .SrcPort => "SRC-PORT",
         .InName => "IN-NAME",
         .InType => "IN-TYPE",
+        .InUser => "IN-USER",
         .Network => "NETWORK",
         .ProcessName => "PROCESS-NAME",
         .RuleSetRef => "RULE-SET",
@@ -408,6 +410,7 @@ pub struct MatchContext {
     pub src_port: u16
     pub in_name: str
     pub in_type: str
+    pub in_user: str = ""
     pub network: str
     pub process_name: str = ""
 }
@@ -526,6 +529,7 @@ priv fn rule_hits(rs: RuleSet, r: Rule, ctx: MatchContext) -> bool {
         .SrcPort => ctx.src_port > 0 && ctx.src_port >= r.port && ctx.src_port <= r.port_end,
         .InName => ctx.in_name.len() > 0 && ascii_lower(ctx.in_name) == r.value,
         .InType => ctx.in_type.len() > 0 && ascii_lower(ctx.in_type) == r.value,
+        .InUser => ctx.in_user.len() > 0 && ascii_lower(ctx.in_user) == r.value,
         .Network => ctx.network.len() > 0 && ascii_lower(ctx.network) == r.value,
         .ProcessName => ctx.process_name.len() > 0 && ascii_lower(ctx.process_name) == r.value,
         .RuleSetRef => provider_hits(rs, r.value, ctx),
@@ -748,6 +752,11 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, has_mmdb: bo
         r.kind = .InName
     } else if norm == "in_type" {
         r.kind = .InType
+    } else if norm == "in_user" {
+        if value.len() == 0 {
+            fail ConfigError { msg: "bad IN-USER: empty" }
+        }
+        r.kind = .InUser
     } else if norm == "network" {
         if value != "tcp" && value != "udp" {
             fail ConfigError { msg: "bad NETWORK: $value" }
@@ -896,6 +905,19 @@ test "PROCESS-NAME rules match case-insensitively and track lazy lookup flag" {
     assert hit.outbound == "proxy" && hit.matched == "PROCESS-NAME,curl"
     let miss = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "http", network: "tcp", process_name: "firefox" })
     assert miss.outbound == "direct"
+}
+
+test "IN-USER rules match authenticated inbound username case-insensitively" {
+    let rs = build_rules([
+        RuleSource { kind: "IN-USER", value: "Alice", outbound: "proxy" },
+        RuleSource { kind: "match", value: "", outbound: "direct" },
+    ], move Map.new(), "direct")?
+    let hit = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "socks5", in_user: "alice", network: "tcp" })
+    assert hit.outbound == "proxy" && hit.matched == "IN-USER,alice"
+    let miss = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "socks5", in_user: "bob", network: "tcp" })
+    assert miss.outbound == "direct"
+    let anon = decide_ctx(rs, MatchContext { host: "example.com", dest_ip: .None, src_ip: .None, port: 443, src_port: 12345, in_name: "mixed", in_type: "socks5", network: "tcp" })
+    assert anon.outbound == "direct"
 }
 
 /// Compile JSON rule sources without external rule providers.
