@@ -110,6 +110,12 @@ pub struct Session {
     pub udp_socks_ctrl_fd: i32,
     pub udp_socks_relay: Option<std.sys.SocketAddr>,
     pub udp_socks_name: str,
+    pub udp_vless_fd: i32,
+    pub udp_vless_ctrl: i32,
+    pub udp_vless_rx: VlessRx,
+    pub udp_vless_buf: std.bytes.Bytes,
+    pub udp_vless_key: str,
+    pub udp_vless_dest: Dest,
     pub udp_ss2022_sid: u64,
     pub udp_ss2022_pid: u64,
     pub udp_dests: Vec<str>,
@@ -205,6 +211,12 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         udp_socks_ctrl_fd: -1,
         udp_socks_relay: .None,
         udp_socks_name: "",
+        udp_vless_fd: -1,
+        udp_vless_ctrl: -1,
+        udp_vless_rx: VlessRx.new(),
+        udp_vless_buf: std.bytes.Bytes.new(),
+        udp_vless_key: "",
+        udp_vless_dest: Dest { host: "", port: 0, ip: .None, literal: false },
         udp_ss2022_sid: 0,
         udp_ss2022_pid: 0,
         udp_dests: [],
@@ -447,6 +459,15 @@ pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll,
         close_raw(s.udp_socks_ctrl_fd)
         s.udp_socks_ctrl_fd = -1
     }
+    if s.udp_vless_fd >= 0 {
+        unwatch(mut poll, s.udp_vless_fd)
+        close_raw(s.udp_vless_fd)
+        s.udp_vless_fd = -1
+    }
+    if s.udp_vless_ctrl >= 0 {
+        close_raw(s.udp_vless_ctrl)
+        s.udp_vless_ctrl = -1
+    }
 }
 
 pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
@@ -591,6 +612,8 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalW
                 on_udp_client(mut srv, mut poll, raw & (TOKEN_UDP_CLIENT - 1))
             } else if raw & TOKEN_UDP_UPSTREAM != 0 {
                 on_udp_upstream(mut srv, raw & (TOKEN_UDP_UPSTREAM - 1))
+            } else if raw & TOKEN_UDP_VLESS != 0 {
+                on_udp_vless(mut srv, mut poll, raw & (TOKEN_UDP_VLESS - 1))
             } else if raw & TOKEN_PROBE != 0 {
                 on_probe_event(mut srv, mut poll, raw & (TOKEN_PROBE - 1), readable, writable, dead)
             } else {

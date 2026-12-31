@@ -3,6 +3,7 @@ namespace vein
 
 pub const TOKEN_UDP_CLIENT: u64 = 1 << 60
 pub const TOKEN_UDP_UPSTREAM: u64 = 1 << 59
+pub const TOKEN_UDP_VLESS: u64 = 1 << 56
 
 priv fn bind_ephemeral_udp(addr: std.sys.SocketAddr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(addr)?) } catch { std.sys.IoError { .. } => .None }
@@ -152,7 +153,7 @@ priv fn open_upstream_socks_udp(server_addr: std.sys.SocketAddr, user: str, pass
 }
 
 /// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, SS AEAD/2022 UDP, and upstream SOCKS5 UDP).
-pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
     let s = sess
@@ -345,7 +346,57 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                             udp_drop(mut srv, mut s, out.name, "cannot resolve SOCKS5 server")
                         }
                     },
-                    .Http | .Vless | .Trojan => {
+                    .Vless => {
+                        let .Some(uuid) = parse_vless_uuid(out.uuid) else {
+                            udp_drop(mut srv, mut s, out.name, "invalid VLESS uuid")
+                            srv.sessions.insert(id, s)
+                            return
+                        }
+                        if resolve_addr_cached(out.server, out.port, mut srv.resolve_cache, now_ms()) is .Some(vless_addr) {
+                            let vkey = "${out.name}|${dest.host}:${dest.port}"
+                            let payload = raw[pkt.payload_offset..]
+                            let fresh = s.udp_vless_fd < 0 || s.udp_vless_key != vkey
+                            if fresh {
+                                close_vless_udp(mut poll, mut s)
+                                if open_vless_udp_stream(out, vless_addr, srv.cfg.timeouts.connect_ms) is .Some((vfd, vctrl)) {
+                                    if !watch(mut poll, vfd, TOKEN_UDP_VLESS | s.id, std.sys.Interest.of(.Readable)) {
+                                        close_raw(vfd)
+                                        if vctrl >= 0 { close_raw(vctrl) }
+                                        udp_drop(mut srv, mut s, out.name, "cannot watch VLESS UDP stream")
+                                    } else {
+                                        s.udp_vless_fd = vfd
+                                        s.udp_vless_ctrl = vctrl
+                                        s.udp_vless_rx = VlessRx.new()
+                                        s.udp_vless_buf.clear()
+                                        s.udp_vless_key = vkey
+                                        s.udp_vless_dest = dest.clone()
+                                        let wire = std.bytes.Bytes.with_capacity(payload.len() + 64)
+                                        if vless_encode_udp_request(uuid, dest.host, dest.port, payload, mut wire) {
+                                            let vf = std.os.from_raw(vfd)
+                                            let sent = try { std.sys.Net.send(vf, wire.view_of())?; wire.len() } catch { _ => 0 }
+                                            let _ = std.os.into_raw(move vf)
+                                            srv.stats.up_bytes += sent
+                                            s.up_bytes += sent
+                                        }
+                                    }
+                                } else {
+                                    udp_drop(mut srv, mut s, out.name, "cannot connect VLESS UDP stream")
+                                }
+                            } else {
+                                let wire = std.bytes.Bytes.with_capacity(payload.len() + 4)
+                                if vless_encode_udp_frame(payload, mut wire) {
+                                    let vf = std.os.from_raw(s.udp_vless_fd)
+                                    let sent = try { std.sys.Net.send(vf, wire.view_of())?; wire.len() } catch { _ => 0 }
+                                    let _ = std.os.into_raw(move vf)
+                                    srv.stats.up_bytes += sent
+                                    s.up_bytes += sent
+                                }
+                            }
+                        } else {
+                            udp_drop(mut srv, mut s, out.name, "cannot resolve VLESS server")
+                        }
+                    },
+                    .Http | .Trojan => {
                         udp_drop(mut srv, mut s, out.name, "outbound does not support UDP")
                     },
                 }
@@ -426,6 +477,80 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
                 }
             }
         }
+    }
+    srv.sessions.insert(id, s)
+}
+
+priv fn close_vless_udp(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll, std.sys.Net } {
+    if s.udp_vless_fd >= 0 {
+        unwatch(mut poll, s.udp_vless_fd)
+        close_raw(s.udp_vless_fd)
+        s.udp_vless_fd = -1
+    }
+    if s.udp_vless_ctrl >= 0 {
+        close_raw(s.udp_vless_ctrl)
+        s.udp_vless_ctrl = -1
+    }
+    s.udp_vless_buf.clear()
+    s.udp_vless_key = ""
+}
+
+priv fn open_vless_udp_stream(out: Outbound, server_addr: std.sys.SocketAddr, timeout_ms: u64) -> Option<(i32, i32)> needs { std.sys.Net, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+    if out.tls {
+        let sni = if out.sni.len() > 0 { out.sni.clone() } else { out.server.clone() }
+        return spawn_tls_bridge(server_addr, sni, out.ca)
+    }
+    let sec = if timeout_ms >= 1000 { (timeout_ms / 1000).to_i64() } else { 3 }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.os.tcp_connect_addr(server_addr, .Some(std.os.Timespec { sec: sec, nsec: 0 }))?)
+    } catch { _ => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let raw = std.os.into_raw(move fd)
+    if !set_nonblocking_raw(raw) {
+        close_raw(raw)
+        return .None
+    }
+    .Some((raw, -1))
+}
+
+/// Forward framed VLESS UDP-over-TCP replies back to the SOCKS5 UDP client.
+pub fn on_udp_vless(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let held = srv.sessions.remove(id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    if s.udp_vless_fd < 0 || s.udp_client_fd < 0 {
+        srv.sessions.insert(id, s)
+        return
+    }
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let res = recv_into(s.udp_vless_fd, mut chunk, 16384)
+    match res {
+        .Moved(n) => {
+            if n > 0 {
+                s.last_ms = now_ms()
+                if !s.udp_vless_rx.feed(chunk.view_of(), mut s.udp_vless_buf) {
+                    close_vless_udp(mut poll, mut s)
+                    srv.sessions.insert(id, s)
+                    return
+                }
+                while vless_decode_udp_frame(s.udp_vless_buf.view_of()) is .Some((off, plen)) {
+                    if s.udp_peer is .Some(peer) {
+                        let wrapped = build_udp_packet_dest(s.udp_vless_dest.host, s.udp_vless_dest.port, s.udp_vless_dest.ip, s.udp_vless_buf.view_of()[off..(off + plen)])
+                        let cf = std.os.from_raw(s.udp_client_fd)
+                        let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                        let _ = std.os.into_raw(move cf)
+                        let _ = sent
+                        srv.stats.down_bytes += wrapped.len()
+                        s.down_bytes += wrapped.len()
+                    }
+                    s.udp_vless_buf.consume(off + plen)
+                }
+            }
+        },
+        .Blocked => (),
+        .Ended | .Failed => {
+            close_vless_udp(mut poll, mut s)
+        },
     }
     srv.sessions.insert(id, s)
 }
