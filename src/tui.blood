@@ -2,12 +2,23 @@
 namespace vein
 
 @derive(std.Json)
+pub struct TuiDelayEntry {
+    pub delay: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TuiDelayResp {
+    pub delay: u64 = 0
+}
+
+@derive(std.Json)
 pub struct TuiProxy {
     pub name: str = ""
     pub type: str = ""
     pub now: str = ""
     pub all: Vec<str> = []
     pub alive: bool = true
+    pub history: Vec<TuiDelayEntry> = []
 }
 
 @derive(std.Json)
@@ -394,6 +405,19 @@ priv fn action_delete(mut st: TuiState, all: bool) needs { std.sys.Net, std.sys.
     st.force = true
 }
 
+priv fn action_probe(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    if st.tab != 1 { return }
+    let .Some(name) = selected_name(st) else { return }
+    let path = "/proxies/${tui_url_encode(name.clone())}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
+    if api_get(st.api, st.secret, path) is .Some(body) {
+        let parsed = std.json.decode<TuiDelayResp>(body) ?? TuiDelayResp {}
+        st.message = if parsed.delay > 0 { "probe $name: ${parsed.delay}ms" } else { "probe $name: ok" }
+    } else {
+        st.message = "probe $name failed"
+    }
+    st.force = true
+}
+
 priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns } {
     if key == 'q' { st.quit = true; return }
     if key == 9 { st.tab = (st.tab + 1u8) % 6u8; st.sel = 0; st.force = true; return }
@@ -401,6 +425,7 @@ priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns }
     if key == 'j' { st.sel += 1; st.force = true; return }
     if key == 'k' { if st.sel > 0 { st.sel -= 1 }; st.force = true; return }
     if key == 'r' { st.force = true; return }
+    if key == 't' && st.tab == 1 { action_probe(mut st); return }
     if key == 'u' && st.tab == 5 { action_enter(mut st); return }
     if key == 'm' { action_mode(mut st); return }
     if key == 13 || key == 10 { action_enter(mut st); return }
@@ -428,7 +453,13 @@ priv fn render(st: TuiState) -> Vec<str> {
             let .Some(p) = st.proxies.get_cloned(name) else { continue }
             let mark = if i == st.sel { ">" } else { " " }
             let now = if p.now.len() > 0 { " now=${p.now}" } else { "" }
-            let line = "${mark} ${p.name} [${p.type}]${now}"
+            let lat = if p.history.len() > 0 {
+                let last = p.history[p.history.len() - 1].delay
+                if last > 0 { "  ${last}ms" } else { "" }
+            } else {
+                ""
+            }
+            let line = "${mark} ${p.name} [${p.type}]${now}${lat}"
             lines.push(tui_fit(line, w))
         }
         if st.proxy_names.len() == 0 { lines.push("(no proxies; is the API address correct?)") }
@@ -467,7 +498,7 @@ priv fn render(st: TuiState) -> Vec<str> {
         if st.providers.len() == 0 { lines.push("(no proxy or rule providers configured)") }
     }
     while lines.len() < st.rows - 1 { lines.push("") }
-    lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | d/D close | m mode | r refresh  ${st.message}", w))
+    lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | t test | d/D close | m mode | r refresh  ${st.message}", w))
     lines
 }
 
@@ -571,4 +602,16 @@ test "tui decodes providers with subscriptionInfo and renders Providers tab" {
     assert out[1].contains("6 Providers")
     assert out[2].contains("airport [Proxy/HTTP]")
     assert out[3].contains("ads [Rule/File]")
+}
+
+test "tui decodes proxy delay history and renders latency" {
+    let j = r#"{"proxies":{"hk1":{"name":"hk1","type":"Trojan","alive":true,"history":[{"delay":85},{"delay":42}]}}}"#
+    let pp = std.json.decode<TuiProxies>(j) ?? TuiProxies {}
+    let st = TuiState.new("127.0.0.1:9090", "")
+    st.tab = 1u8
+    st.proxies = pp.proxies
+    st.proxy_names = ["hk1"]
+    let out = render(st)
+    assert out.len() >= 3
+    assert out[2].contains("hk1 [Trojan]  42ms")
 }
