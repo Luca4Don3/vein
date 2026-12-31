@@ -300,9 +300,10 @@ placeholder; supply a real list for production-like use.
 `geosite` values name categories from files in the top-level `geosite` map
 (each file is a v2fly-style `geosite.dat` protobuf containing one or more
 GeoSite entries; all categories in a configured file are loaded). Rule values
-are case-insensitive and matched against the destination host only when the
-client supplied a domain. Domain attributes in geosite entries are currently
-ignored. Files are re-read on `SIGHUP` / `PUT /configs`.
+are case-insensitive, support optional `@attr` / `@!attr` domain attribute
+filters (e.g. `GEOSITE,google@cn` or `GEOSITE,google@!cn`), and are matched
+against the destination host only when the client supplied a domain. Files are
+re-read on `SIGHUP` / `PUT /configs`.
 
 ### DNS fields
 
