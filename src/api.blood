@@ -1013,7 +1013,103 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         srv.resolve_cache.clear()
         return http_reply(mut s, 204, "No Content", "")
     }
+    if (method == "POST" || method == "DELETE") && path == "/cache/fakeip/flush" {
+        srv.dns.flush_fakeip()
+        return http_reply(mut s, 204, "No Content", "")
+    }
+    if method == "GET" && path == "/dns/query" {
+        let (code, reason, body) = handle_dns_query_api(srv, query)
+        return http_reply(mut s, code, reason, body)
+    }
     http_reply(mut s, 404, "Not Found", "{\"message\":\"not found\"}")
+}
+
+priv fn dns_query_json(name: str, qtype: u16, answers: Vec<str>) -> str {
+    let status: u64 = if answers.len() > 0 { 0 } else { 3 }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"Status\":")
+    out.push_u64(status)
+    out.push_str(",\"TC\":false,\"RD\":true,\"RA\":true,\"AD\":false,\"CD\":false,\"Question\":[{\"Name\":")
+    json_escape(mut out, "${name}.")
+    out.push_str(",\"Qtype\":")
+    out.push_u64(qtype.to_u64())
+    out.push_str(",\"Qclass\":1}]")
+    if answers.len() > 0 {
+        out.push_str(",\"Answer\":[")
+        let first = true
+        for ip in answers {
+            if !first { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            json_escape(mut out, "${name}.")
+            out.push_str(",\"type\":")
+            out.push_u64(qtype.to_u64())
+            out.push_str(",\"TTL\":60,\"data\":")
+            json_escape(mut out, ip)
+            out.push_byte('}')
+            first = false
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn resolve_dns_query(srv: Server, name: str, want_v6: bool) -> Vec<str> needs { std.sys.Dns } {
+    let out: Vec<str> = []
+    let low = ascii_lower(name.trim())
+    if low.len() == 0 {
+        return out
+    }
+    if srv.dns.hosts.get_view(low) is .Some(hval) {
+        if parse_ip(hval) is .Some(ip) {
+            let is_v6 = ip is .V6(_)
+            if is_v6 == want_v6 {
+                out.push(ip.text())
+                return out
+            }
+        }
+    }
+    let resolved = try { std.sys.Dns.resolve(low)? } catch { _ => [] }
+    for text in resolved {
+        if parse_ip(text) is .Some(ip) {
+            let is_v6 = ip is .V6(_)
+            if is_v6 == want_v6 && !out.contains(ip.text()) {
+                out.push(ip.text())
+            }
+        }
+    }
+    out
+}
+
+priv fn handle_dns_query_api(srv: Server, query: str) -> (u16, str, str) needs { std.sys.Dns } {
+    let .Some(raw_name) = query_param_str(query, "name") else {
+        return (400, "Bad Request", "{\"message\":\"missing name parameter\"}")
+    }
+    let name = ascii_lower(raw_name.trim())
+    if name.len() == 0 {
+        return (400, "Bad Request", "{\"message\":\"empty name parameter\"}")
+    }
+    let type_str = ascii_lower((query_param_str(query, "type") ?? "A").trim())
+    let (qtype, want_v6) = if type_str == "aaaa" || type_str == "28" {
+        (28u16, true)
+    } else if type_str == "a" || type_str == "1" || type_str.len() == 0 {
+        (1u16, false)
+    } else {
+        return (400, "Bad Request", "{\"message\":\"unsupported dns query type\"}")
+    }
+    let answers = resolve_dns_query(srv, name, want_v6)
+    (200, "OK", dns_query_json(name, qtype, answers))
+}
+
+test "dns_query_json formats Mihomo DoH-style JSON response" {
+    let ok = dns_query_json("example.com", 1, ["93.184.216.34"])
+    assert ok.contains("\"Status\":0")
+    assert ok.contains("\"Qtype\":1")
+    assert ok.contains("\"data\":\"93.184.216.34\"")
+    let nx = dns_query_json("missing.invalid", 28, [])
+    assert nx.contains("\"Status\":3")
+    assert nx.contains("\"Qtype\":28")
+    assert !nx.contains("\"Answer\"")
 }
 
 test "url_decode handles percent-encoding" {
