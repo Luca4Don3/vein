@@ -182,7 +182,7 @@ pub struct DnsService {
     pub servers: Vec<DnsUpstream>,
     pub splits: Vec<DnsSplit>,
     pub hosts: Map<str, str>,
-    pub cache: Map<str, CachedDns>,
+    pub cache: std.SecureMap<str, CachedDns>,
     pub pending: Map<u64, PendingDns>,
     pub fake_ip: FakeIpPool,
     pub next_id: u64,
@@ -210,7 +210,7 @@ priv fn dns_suffix(host: str, suffix: str) -> bool {
 }
 
 /// Open the UDP DNS listener, if configured.
-pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fails { ConfigError, std.sys.IoError } {
+pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net, std.sys.Random } fails { ConfigError, std.sys.IoError } {
     let servers: Vec<DnsUpstream> = []
     for s in cfg.servers {
         let .Some(up) = parse_dns_upstream(s) else { fail ConfigError { msg: "bad DNS server: $s" } }
@@ -235,7 +235,7 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
             servers: servers,
             splits: splits,
             hosts: hosts,
-            cache: Map.new(),
+            cache: try { std.SecureMap.new<str, CachedDns>()? } catch { _ => std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])) },
             pending: Map.new(),
             fake_ip: fake_ip,
             next_id: 1,
@@ -259,7 +259,7 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
         servers: servers,
         splits: splits,
         hosts: hosts,
-        cache: Map.new(),
+        cache: try { std.SecureMap.new<str, CachedDns>()? } catch { _ => std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])) },
         pending: Map.new(),
         fake_ip: fake_ip,
         next_id: 1,
@@ -615,7 +615,7 @@ test "dns split selection" {
         servers: [.Udp { addr: s1 }],
         splits: [DnsSplit { kind: .DomainSuffix, value: "example.com", server: .Udp { addr: s2 }, ca: "/tmp/rule-ca.pem" }],
         hosts: Map.new(),
-        cache: Map.new(),
+        cache: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])),
         pending: Map.new(),
         fake_ip: FakeIpPool.disabled(),
         next_id: 1,

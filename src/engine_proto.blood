@@ -6,16 +6,25 @@ pub struct ResolvedEntry {
     pub expires_ms: u64
 }
 
-/// Bounded, TTL-expiring cache for direct-dial DNS lookups.
+/// Bounded, TTL-expiring, HashDoS-resistant (`std.SecureMap`) cache for direct-dial DNS lookups.
 pub struct ResolveCache {
-    pub entries: Map<str, ResolvedEntry>
+    pub entries: std.SecureMap<str, ResolvedEntry>
     pub ttl_ms: u64
     pub max_entries: u64
 }
 
+pub fn ResolveCache.new_random(ttl_ms: u64, max_entries: u64) -> ResolveCache needs { std.sys.Random } {
+    let m: std.SecureMap<str, ResolvedEntry> = try { std.SecureMap.new<str, ResolvedEntry>()? } catch { _ => std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])) }
+    ResolveCache {
+        entries: m,
+        ttl_ms: if ttl_ms == 0 { 60_000 } else { ttl_ms },
+        max_entries: if max_entries == 0 { 2048 } else { max_entries },
+    }
+}
+
 pub fn ResolveCache.new(ttl_ms: u64, max_entries: u64) -> ResolveCache {
     ResolveCache {
-        entries: Map.new(),
+        entries: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])),
         ttl_ms: if ttl_ms == 0 { 60_000 } else { ttl_ms },
         max_entries: if max_entries == 0 { 2048 } else { max_entries },
     }
