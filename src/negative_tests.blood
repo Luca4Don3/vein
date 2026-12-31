@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+test "negative: DNS wire parser rejects truncated, pointer-loop and zero-question packets" {
+    assert parse_query([]) is .None
+    assert parse_query([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) is .None
+    // Header with QDCOUNT=0
+    assert parse_query([0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is .None
+    // Header with QDCOUNT=1 and self-referencing compression pointer at offset 12
+    assert parse_query([0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1]) is .None
+    // Oversized label length (63 bytes declared, only 2 present)
+    assert parse_query([0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 63, 'a', 'b']) is .None
+    // Truncated response TTL returns 0
+    assert response_min_ttl_ms([]) == 0
+    assert response_min_ttl_ms([0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]) == 0
+}
+
+test "negative: SOCKS5 parsers reject bad version, bad ATYP, nonzero FRAG and truncation" {
+    assert parse_greeting([]) is .NeedMore
+    assert parse_greeting([4, 1, 0]) is .Bad
+    assert parse_greeting([5, 0]) is .Bad
+    assert parse_greeting([5, 3, 0]) is .NeedMore
+
+    assert parse_request([]) is .NeedMore
+    assert parse_request([4, 1, 0, 1, 1, 2, 3, 4, 0, 80]) is .Bad
+    assert parse_request([5, 1, 0, 3]) is .NeedMore
+    assert parse_request([5, 1, 0, 9, 1, 2, 3, 4, 0, 80]) is .Bad
+    assert parse_request([5, 1, 0, 3, 0, 0, 80]) is .Bad
+    assert parse_request([5, 1, 0, 1, 1, 2, 3]) is .NeedMore
+
+    assert parse_udp_packet([]) is .None
+    // Non-zero FRAG byte (fragmented UDP unsupported -> must reject)
+    assert parse_udp_packet([0, 0, 1, 1, 1, 2, 3, 4, 0, 53, 99]) is .None
+    // Non-zero RSV bytes
+    assert parse_udp_packet([1, 0, 0, 1, 1, 2, 3, 4, 0, 53, 99]) is .None
+    // Domain length=0
+    assert parse_udp_packet([0, 0, 0, 3, 0, 0, 53]) is .None
+    // Bad ATYP
+    assert parse_udp_packet([0, 0, 0, 7, 1, 2, 3, 4, 0, 53]) is .None
+}
+
+test "negative: HTTP proxy parser rejects malformed request lines and authorities" {
+    assert parse_http_request([]) is .NeedMore
+    assert parse_http_request(std.bytes.of_str("GET / HTTP/1.1\r\n")) is .NeedMore
+    assert parse_http_request(std.bytes.of_str("BADLINE\r\n\r\n")) is .Bad
+    assert parse_http_request(std.bytes.of_str("CONNECT :443 HTTP/1.1\r\n\r\n")) is .Bad
+    assert parse_http_request(std.bytes.of_str("CONNECT example.com:99999 HTTP/1.1\r\n\r\n")) is .Bad
+    assert split_authority("", 80) is .None
+    assert split_authority("[::1", 80) is .None
+    assert split_authority("host:0", 80) is .None
+    assert split_authority("host:abc", 80) is .None
+}
+
+test "negative: TLS SNI and HTTP Host sniffers handle truncated and garbage input" {
+    assert tls_server_name([]) is .None
+    assert tls_server_name([0x16, 0x03, 0x01]) is .None
+    // Valid TLS record header claiming 500 bytes, but truncated
+    assert tls_server_name([0x16, 0x03, 0x01, 0x01, 0xf4, 0x01, 0x00, 0x00]) is .None
+    // Non-TLS plaintext
+    assert tls_server_name(std.bytes.of_str("SSH-2.0-OpenSSH_9.0\r\n")) is .None
+
+    assert http_host([]) is .None
+    assert http_host(std.bytes.of_str("GET / HTTP/1.1\r\nNoHost: 1\r\n\r\n")) is .None
+    assert http_host([0x00, 0xff, 0xfe, 0x01]) is .None
+}
+
+test "negative: WebSocket server handshake and frame decoders reject malformed frames" {
+    assert ws_verify_server_handshake(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n"), "dGhlIHNhbXBsZSBub25jZQ==") is .Bad
+    assert ws_verify_server_handshake(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong\r\n\r\n"), "dGhlIHNhbXBsZSBub25jZQ==") is .Bad
+    // Oversized 64-bit frame (> 1 MiB) must be rejected
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes([0x81, 0x7f, 0, 0, 0, 0, 0x01, 0, 0, 0])
+    assert ws_decode_client_frame(mut huge) is .Invalid
+    // Empty buffer needs more
+    let empty = std.bytes.Bytes.new()
+    assert ws_decode_client_frame(mut empty) is .NeedMore
+}
+
+test "negative: GeoSite protobuf, Shadowsocks, VLESS and YAML reject malformed inputs" {
+    // GeoSite protobuf: truncated varint, bad wire type 6, overlong length
+    assert parse_geosite_dat([0x80, 0x80, 0x80]) is .None
+    assert parse_geosite_dat([0x0e]) is .None
+    assert parse_geosite_dat([0x0a, 0x7f, 0x01]) is .None
+
+    // Shadowsocks address & UDP decrypt
+    assert ss_decode_addr([]) is .None
+    assert ss_decode_addr([1, 1, 2, 3]) is .None
+    assert ss_decode_addr([3, 10, 'a', 'b']) is .None
+    assert ss_decode_addr([9, 1, 2, 3, 4, 5, 6]) is .None
+    let dump = std.bytes.Bytes.new()
+    assert ss_udp_decrypt(.Aes256Gcm, "pw", [1, 2, 3], mut dump) is .None
+    assert ss_udp_decrypt(.Ss2022Aes256Gcm, "pw", [1, 2, 3], mut dump) is .None
+
+    // VLESS UUID & response stripper
+    assert parse_vless_uuid("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz") is .None
+    let rx = VlessRx.new()
+    let out = std.bytes.Bytes.new()
+    assert !rx.feed([0xff, 0x00], mut out)
+
+    // YAML parser handles empty/comment-only input cleanly
+    let parsed_empty = try { let _ = parse_mihomo_yaml("# comment only\n\n")?; true } catch { _ => false }
+    assert parsed_empty
+}
