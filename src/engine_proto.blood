@@ -194,7 +194,8 @@ pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, 
         let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
         let ca = ob.ca.clone()
         let name = ob.name.clone()
-        let bridge_opt = spawn_tls_bridge(addr, sni, ca)
+        let alpn = if s.out is .Some(ob) { ob.alpn.clone() } else { [] }
+        let bridge_opt = spawn_tls_bridge_alpn(addr, sni, ca, alpn)
         let .Some(bridge_fds) = bridge_opt else {
             log_line("connect", "TLS bridge spawn failed")
             srv.pm.record_failure(name, now)
