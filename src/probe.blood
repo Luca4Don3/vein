@@ -232,7 +232,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
     }
     let dial_host = if ob.kind is .Direct { target_host.clone() } else { ob.server.clone() }
     let dial_port = if ob.kind is .Direct { target_port } else { ob.port }
-    let .Some(addr) = resolve_addr(dial_host, dial_port, mut srv.resolve_cache) else {
+    let .Some(addr) = resolve_addr_cached(dial_host, dial_port, mut srv.resolve_cache, now_ms()) else {
         srv.pm.record_failure(ob.name, now)
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"resolve failed\"}")
         return false
