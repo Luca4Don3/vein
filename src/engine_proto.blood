@@ -229,6 +229,7 @@ pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, 
                 close_raw(raw)
                 return fail_session(mut poll, mut s, 502)
             }
+            let _ = tune_tcp_raw(raw)
             s.upstream = raw
             s.upstream_reg = false
             s.connect_deadline = now + srv.cfg.timeouts.connect_ms
@@ -240,6 +241,7 @@ pub fn start_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, 
                 close_raw(raw)
                 return fail_session(mut poll, mut s, 502)
             }
+            let _ = tune_tcp_raw(raw)
             s.upstream = raw
             s.upstream_reg = false
             s.phase = .Connecting
