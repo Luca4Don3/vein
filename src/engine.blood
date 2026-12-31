@@ -263,7 +263,7 @@ priv fn new_stats() -> Stats {
     Stats { accepted: 0, active: 0, rejected: 0, failed: 0, up_bytes: 0, down_bytes: 0, by_out: Map.new() }
 }
 
-pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { ConfigError, std.sys.IoError } {
+pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move geosites: Map<str, GeoSiteTable>, move providers: Map<str, RuleProviderData>, mut poll: std.sys.Poller) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { ConfigError, std.sys.IoError } {
     let raw_geo = geo.clone()
     let provider_due = rule_provider_schedule(cfg, now_ms())
     let proxy_due = proxy_provider_schedule(cfg, now_ms())
@@ -345,7 +345,7 @@ pub fn start(move cfg: Config, move geo: Map<str, Vec<Cidr>>, move geosites: Map
         dns: dns,
         probes: ProbeManager.new(cfg.timeouts.probe_interval_ms),
         logger: RingLogger.new(256, cfg.log_level),
-        resolve_cache: ResolveCache.new(60_000, 2048),
+        resolve_cache: ResolveCache.new_random(60_000, 2048),
         raw_geo: raw_geo,
         rule_provider_due: provider_due,
         proxy_provider_due: proxy_due,
