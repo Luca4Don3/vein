@@ -123,6 +123,12 @@ pub fn FakeIpPool.build(enabled: bool, range_text: str, filters_raw: Vec<str>) -
     }
 }
 
+pub fn FakeIpPool.flush(mut p: FakeIpPool) {
+    p.ip_to_host.clear()
+    p.host_to_ip.clear()
+    p.next_offset = 2
+}
+
 pub fn FakeIpPool.is_filtered(p: FakeIpPool, host: str) -> bool {
     for f in p.filters {
         if wildcard_match(host, f) {
@@ -255,6 +261,19 @@ pub fn open(cfg: DnsCfg, timeout_ms: u64) -> DnsService needs { std.sys.Net } fa
 
 pub fn DnsService.flush_cache(mut d: DnsService) {
     d.cache.clear()
+}
+
+pub fn DnsService.flush_fakeip(mut d: DnsService) {
+    d.fake_ip.flush()
+}
+
+test "fake ip pool flush clears mappings and resets offset" {
+    let pool = FakeIpPool.build(true, "198.18.0.1/16", [])?
+    let ip1 = pool.alloc("a.example")
+    assert pool.lookup(.V4(ip1)) is .Some(_)
+    pool.flush()
+    assert pool.lookup(.V4(ip1)) is .None
+    assert pool.next_offset == 2
 }
 
 pub fn DnsService.close(mut d: DnsService) needs { std.sys.Net } {

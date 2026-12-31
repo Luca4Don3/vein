@@ -98,7 +98,8 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
     `GET /providers/proxies`, `GET /providers/rules`,
     `GET/DELETE /connections` (RFC3339 `start` plus numeric `start_ms`),
     `DELETE /connections/:id`,
-    `GET /traffic`, `GET /memory`, `POST /cache/dns/flush`.
+    `GET /traffic`, `GET /memory`, `GET /dns/query`, `POST /cache/dns/flush`,
+    `POST /cache/fakeip/flush`.
   - **RFC 6455 WebSocket streaming API** on `GET /traffic`, `GET /connections`,
     `GET /memory`, and `GET /logs` (real-time structured log stream with
     `?level=`, plus REST `GET /logs`).
