@@ -350,25 +350,36 @@ src/logger.blood        bounded ring-buffer logger backing stderr and /logs
 src/tui.blood           terminal-only controller client (no GUI)
 src/groups.blood        proxy groups (select/fallback/load-balance/url-test)
 src/probe.blood         non-blocking active TCP delay prober
-src/ss.blood            Shadowsocks AEAD & Shadowsocks 2022 (BLAKE3) codec
-src/vless.blood         VLESS v0 TCP request encoder and response stripper
+src/ss.blood            Shadowsocks AEAD, SS2022 (BLAKE3) & linear Secret<T> UDP codec
+src/vless.blood         VLESS v0 TCP/UDP request encoder, framing & response stripper
 src/rules.blood         CIDR/IpSet binary search, rule compilation and matching
-src/geosite.blood       v2fly geosite.dat protobuf parsing and domain matching
+src/domain_trie.blood   O(L) zero-alloc flat reverse-label DomainTrie
+src/geosite.blood       v2fly geosite.dat protobuf parser, @attr filter & DomainTrie
+src/geoip_dat.blood     v2fly geoip.dat IPv4/IPv6 protobuf parser (mmap_ro)
+src/mmdb.blood          zero-dependency MaxMind DB v2 (Country.mmdb) reader
+src/process.blood       Linux PROCESS-NAME lookup via /proc/net and /proc/<pid>/fd
+src/hardening.blood     prctl(PR_SET_DUMPABLE, 0), secret scrubbing & kernel caps probe
 src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
-src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay with Fake-IP reverse lookup
-src/tls_http.blood      blocking HTTPS client for control-plane provider fetches
-src/tls_bridge.blood    per-connection TLS bridge child (--tls-bridge) and spawn helper
+src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay (Direct/SOCKS5/SS/SS2022/VLESS/Trojan)
+src/tls_http.blood      HTTPS client for provider fetches & subscription-userinfo parsing
+src/tls_bridge.blood    TLS bridge child (--tls-bridge) with ALPN support
+src/tls_worker.blood    in-process PoolTasks TLS bridge worker pool over Channel
+src/parallel_fetch.blood PoolTasks bounded concurrent remote provider fetcher
 src/rule_refresh.blood  periodic remote rule-provider refresh
 src/provider_refresh.blood periodic remote proxy-provider refresh via hot reload
-src/trojan.blood        SHA-224 + Trojan CONNECT request header codec
-src/http.blood          proxy request parsing, CONNECT/Forward rewrite, auth
+src/trojan.blood        SHA-224 + Trojan CONNECT & UDP-over-TCP wire codec
+src/http.blood          SIMD header_end, proxy request parsing, CONNECT/Forward, auth
 src/sniff.blood         TLS SNI, HTTP Host, DNS question name
 src/dns_wire.blood      DNS message parse/build/AAAA/cache-id helpers
-src/dns_server.blood    UDP split resolver, Fake-IP pool, cache, timeout
-src/dns_secure.blood    blocking DoT/DoH DNS exchanges over Blood TLS
-src/transparent.blood   original destination, peer address, IP_TRANSPARENT
+src/dns_server.blood    UDP/TCP split resolver, Fake-IP pool, SecureMap cache, timeout
+src/dns_secure.blood    DoT and DoH (POST + RFC 8484 GET, per-rule CA) over Blood TLS
+src/dns_async.blood     static hosts fast path and with_timeout bounded DNS resolver
+src/transparent.blood   IPv4/IPv6 original destination, peer address, IP(V6)_TRANSPARENT
 src/net_io.blood        non-blocking read/write/flush/watch helpers
 src/route.blood         outbound/kind/destination types
+src/bench.blood         @budget zero-alloc guards and blood bench microbenchmarks
+src/negative_tests.blood malformed & boundary-input negative test suite
+src/sim_tests.blood     Tasks.Deterministic + SimClock virtual-time failover tests
 ```
 
 The data path is one thread with one `std.sys.Poll` queue. Each accepted
