@@ -117,9 +117,20 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$A
 
 echo "smoke: Mihomo controller endpoints (/version, /configs, /proxies, /rules, /connections)"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/version" | grep -q '"meta":true' || fail "/version missing meta"
+curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/version" | grep -q '"caps":' || fail "/version missing kernel caps"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/rules" | grep -q '"RULE-SET"' || fail "/rules missing RULE-SET"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/proxies" | grep -q '"Selector"' || fail "/proxies missing Selector"
 curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/connections" | grep -q '"connections"' || fail "/connections failed"
+
+echo "smoke: /dns/query, /cache/fakeip/flush, PUT /providers/rules/:name and TUI Providers tab"
+curl -fsS --max-time 5 -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/dns/query?name=example.com&type=A" | grep -q '"data":"203.0.113.7"' || fail "/dns/query did not return static host"
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/cache/fakeip/flush")
+[ "$code" = "204" ] || fail "expected 204 from /cache/fakeip/flush, got $code"
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X PUT -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/providers/rules/blocked")
+[ "$code" = "204" ] || fail "expected 204 from PUT /providers/rules/blocked, got $code"
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X PUT -H "Authorization: Bearer $API_SECRET" "http://127.0.0.1:$API_PORT/providers/rules/nonexistent")
+[ "$code" = "404" ] || fail "expected 404 for unknown rule provider, got $code"
+"$ROOT/vein" --tui-dump "127.0.0.1:$API_PORT" "$API_SECRET" 5 | grep -q "blocked \[Rule/File\]" || fail "TUI Providers tab missing blocked provider"
 
 echo "smoke: proxy group starts on reject, then switches dynamically to direct"
 code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -x "http://127.0.0.1:$PROXY_PORT" "http://127.0.0.1:$HTTP_PORT/index.html")
