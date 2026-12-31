@@ -293,6 +293,7 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
     let cfg = Config {}
     let bind_addr = "127.0.0.1"
     let allow_lan = false
+    let reuse_port = false
     let mixed_port: u16 = 0
     let http_port: u16 = 0
     let socks_port: u16 = 0
@@ -342,6 +343,9 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
                 section = ""
             } else if key == "allow-lan" {
                 allow_lan = ascii_lower(unquote_yaml(val)) == "true"
+                section = ""
+            } else if key == "reuse-port" || key == "reuse_port" {
+                reuse_port = ascii_lower(unquote_yaml(val)) == "true"
                 section = ""
             } else if key == "bind-address" {
                 let b = unquote_yaml(val)
@@ -601,19 +605,19 @@ pub fn parse_mihomo_yaml(text: str) -> Config fails { ConfigError } {
 
     let listen_ip = if allow_lan && bind_addr == "127.0.0.1" { "0.0.0.0" } else { bind_addr }
     if mixed_port > 0 {
-        cfg.inbounds.push(InboundCfg { name: "mixed", kind: "mixed", listen: listen_ip.clone(), port: mixed_port })
+        cfg.inbounds.push(InboundCfg { name: "mixed", kind: "mixed", listen: listen_ip.clone(), port: mixed_port, reuse_port: reuse_port })
     }
     if http_port > 0 {
-        cfg.inbounds.push(InboundCfg { name: "http", kind: "http", listen: listen_ip.clone(), port: http_port })
+        cfg.inbounds.push(InboundCfg { name: "http", kind: "http", listen: listen_ip.clone(), port: http_port, reuse_port: reuse_port })
     }
     if socks_port > 0 {
-        cfg.inbounds.push(InboundCfg { name: "socks5", kind: "socks5", listen: listen_ip.clone(), port: socks_port })
+        cfg.inbounds.push(InboundCfg { name: "socks5", kind: "socks5", listen: listen_ip.clone(), port: socks_port, reuse_port: reuse_port })
     }
     if redir_port > 0 {
-        cfg.inbounds.push(InboundCfg { name: "redirect", kind: "redirect", listen: listen_ip.clone(), port: redir_port })
+        cfg.inbounds.push(InboundCfg { name: "redirect", kind: "redirect", listen: listen_ip.clone(), port: redir_port, reuse_port: reuse_port })
     }
     if tproxy_port > 0 {
-        cfg.inbounds.push(InboundCfg { name: "tproxy", kind: "tproxy", listen: listen_ip.clone(), port: tproxy_port })
+        cfg.inbounds.push(InboundCfg { name: "tproxy", kind: "tproxy", listen: listen_ip.clone(), port: tproxy_port, reuse_port: reuse_port })
     }
 
     if dns_enable && dns_listen_raw.len() > 0 {
@@ -823,4 +827,14 @@ rules:
     assert cfg.rules[0].kind == "DOMAIN-REGEX"
     assert cfg.rules[0].value == "^ads[.]+"
     assert cfg.rules[0].outbound == "reject"
+}
+
+test "parse reuse-port option from YAML" {
+    let yaml = r#"
+mixed-port: 7890
+reuse-port: true
+"#
+    let cfg = parse_mihomo_yaml(yaml)?
+    assert cfg.inbounds.len() == 1
+    assert cfg.inbounds[0].reuse_port
 }

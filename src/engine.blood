@@ -298,7 +298,11 @@ pub fn start(move cfg: Config, move tables: ExternalTables, mut poll: std.sys.Po
     for ib in cfg.inbounds {
         let addr = inbound_addr(ib)?
         let kind = listener_kind(ib.kind)
-        let fd = if kind is .Tproxy { open_tproxy(addr)? } else { std.sys.Net.listen(addr, std.sys.ListenOptions {})? }
+        let fd = if kind is .Tproxy || ib.reuse_port {
+            open_tcp_listener(addr, kind is .Tproxy, ib.reuse_port)?
+        } else {
+            std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        }
         let raw = std.os.into_raw(move fd)
         if !set_nonblocking_raw(raw) {
             close_raw(raw)
