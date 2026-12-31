@@ -368,7 +368,7 @@ priv fn enter_relay(mut s: Session, now_unix: u64) needs { std.sys.Random } {
                 init_plain.push_bytes(s.head_out.view_of())
             }
             init_plain.push_bytes(s.pending.view_of())
-            let req = trojan_request(ob.pass.clone(), s.dest.host.clone(), s.dest.port, init_plain.view_of())
+            let req = trojan_request(ob.pass, s.dest.host, s.dest.port, init_plain.view_of())
             s.to_up.clear()
             let _ = send_up_payload(mut s, req.view_of())
         }

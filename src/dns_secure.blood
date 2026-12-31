@@ -5,7 +5,7 @@ namespace vein
 /// thread with an explicit deadline; it is not used for data-plane sessions.
 pub fn query_secure_dns(up: DnsUpstream, query: Vec<u8>, ca_path: str, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let (host, port, path, mode) = match up {
-        .Tls { host, port } => (host.clone(), port, "".clone(), 0u8),
+        .Tls { host, port } => (host.clone(), port, "", 0u8),
         .Https { host, port, path } => (host.clone(), port, path.clone(), 1u8),
         .HttpsGet { host, port, path } => (host.clone(), port, path.clone(), 2u8),
         .Udp { addr: _ } => return .None,

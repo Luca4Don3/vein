@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct TuiDelayEntry {
     pub delay: u64 = 0
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct TuiDelayResp {
     pub delay: u64 = 0
 }
@@ -81,7 +81,7 @@ pub struct TuiLogs {
     pub logs: Vec<TuiLog> = []
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct TuiSubInfo {
     pub Upload: u64 = 0
     pub Download: u64 = 0
@@ -366,7 +366,7 @@ priv fn action_enter(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
         if st.sel >= st.providers.len() { return }
         let row = st.providers[st.sel]
         let base = if row.is_proxy { "/providers/proxies/" } else { "/providers/rules/" }
-        let ok = api_ok(st.api, st.secret, "PUT", "${base}${tui_url_encode(row.name.clone())}", "")
+        let ok = api_ok(st.api, st.secret, "PUT", "${base}${tui_url_encode(row.name)}", "")
         st.message = if ok { "refreshed provider ${row.name}" } else { "provider refresh failed" }
         st.force = true
         return
@@ -375,11 +375,11 @@ priv fn action_enter(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
     let .Some(name) = selected_name(st) else { return }
     let .Some(p) = st.proxies.get_cloned(name) else { return }
     if p.all.len() == 0 { return }
-    let cur = find_member(p, p.now.clone()) ?? 0
+    let cur = find_member(p, p.now) ?? 0
     let next = (cur + 1) % p.all.len()
     let member = p.all[next].clone()
-    let body = "{\"name\":${tui_json(member.clone())}}"
-    let ok = api_ok(st.api, st.secret, "PUT", "/proxies/${tui_url_encode(name.clone())}", body)
+    let body = "{\"name\":${tui_json(member)}}"
+    let ok = api_ok(st.api, st.secret, "PUT", "/proxies/${tui_url_encode(name)}", body)
     st.message = if ok { "selected $name -> $member" } else { "select failed" }
     st.force = true
 }
@@ -408,7 +408,7 @@ priv fn action_delete(mut st: TuiState, all: bool) needs { std.sys.Net, std.sys.
 priv fn action_probe(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
     if st.tab != 1 { return }
     let .Some(name) = selected_name(st) else { return }
-    let path = "/proxies/${tui_url_encode(name.clone())}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
+    let path = "/proxies/${tui_url_encode(name)}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
     if api_get(st.api, st.secret, path) is .Some(body) {
         let parsed = std.json.decode<TuiDelayResp>(body) ?? TuiDelayResp {}
         st.message = if parsed.delay > 0 { "probe $name: ${parsed.delay}ms" } else { "probe $name: ok" }
@@ -450,7 +450,7 @@ priv fn render(st: TuiState) -> Vec<str> {
         for i in 0..st.proxy_names.len() {
             if lines.len() >= body_rows + 2 { break }
             let name = st.proxy_names[i]
-            let .Some(p) = st.proxies.get_cloned(name) else { continue }
+            let .Some(p) = st.proxies.get_view(name) else { continue }
             let mark = if i == st.sel { ">" } else { " " }
             let now = if p.now.len() > 0 { " now=${p.now}" } else { "" }
             let lat = if p.history.len() > 0 {
@@ -497,7 +497,11 @@ priv fn render(st: TuiState) -> Vec<str> {
         }
         if st.providers.len() == 0 { lines.push("(no proxy or rule providers configured)") }
     }
-    while lines.len() < st.rows - 1 { lines.push("") }
+    let need = if st.rows > 1 { st.rows - 1 } else { 0 }
+    if lines.len() < need {
+        lines.reserve(need - lines.len())
+        while lines.len() < need { lines.push("") }
+    }
     lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | t test | d/D close | m mode | r refresh  ${st.message}", w))
     lines
 }
@@ -516,8 +520,8 @@ priv fn draw(st: TuiState) needs { std.sys.Stdio } {
 
 pub fn run_tui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Env } {
     let dump = args[0] == "--tui-dump"
-    let api = if args.len() > 1 { args[1].clone() } else { "127.0.0.1:9090".clone() }
-    let secret = if args.len() > 2 { args[2].clone() } else { "".clone() }
+    let api = if args.len() > 1 { args[1].clone() } else { "127.0.0.1:9090" }
+    let secret = if args.len() > 2 { args[2].clone() } else { "" }
     let st = TuiState.new(api, secret)
     let (cols, rows) = tui_size()
     st.cols = cols

@@ -454,7 +454,7 @@ priv fn dispatch_upstream(mut d: DnsService, mut poll: std.sys.Poller, client: O
             _ => {
                 let qvec: Vec<u8> = []
                 qvec.push_bytes(data)
-                if query_secure_dns(server, qvec, eff_ca.clone(), d.timeout_ms) is .Some(resp) {
+                if query_secure_dns(server, qvec, eff_ca, d.timeout_ms) is .Some(resp) {
                     if d.cache_enabled {
                         let ttl_ms = response_min_ttl_ms(resp)
                         if ttl_ms > 0 {
@@ -575,7 +575,7 @@ pub fn expire(mut d: DnsService, mut poll: std.sys.Poller, now: u64) -> Vec<(u64
                     break
                 },
                 _ => {
-                    if query_secure_dns(server, p.query.clone(), p.ca.clone(), d.timeout_ms) is .Some(resp) {
+                    if query_secure_dns(server, p.query, p.ca, d.timeout_ms) is .Some(resp) {
                         if d.cache_enabled {
                             let ttl_ms = response_min_ttl_ms(resp)
                             if ttl_ms > 0 {
