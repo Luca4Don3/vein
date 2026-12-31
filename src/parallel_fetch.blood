@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// One remote provider fetch request.
+pub struct ProviderFetchSpec {
+    pub name: str
+    pub url: str
+    pub ca: str
+    pub cache_path: str
+}
+
+/// Fetch multiple remote text providers concurrently using Blood's `Tasks`
+/// with bounded concurrency (`max_concurrency`), preserving input order.
+pub fn fetch_providers_parallel(specs: Vec<ProviderFetchSpec>, max_concurrency: u64) -> Vec<Option<str>> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if specs.len() == 0 {
+        return []
+    }
+    if specs.len() == 1 {
+        return [fetch_text_cached(specs[0].url, specs[0].ca, specs[0].cache_path)]
+    }
+    let lim = if max_concurrency == 0 { 4 } else { max_concurrency }
+    std.tasks.for_n_bounded(specs.len(), lim, |idx: u64| -> Option<str> {
+        let s = specs[idx]
+        fetch_text_cached(s.url, s.ca, s.cache_path)
+    })
+}
+
+test "PoolTasks for_n_bounded preserves order under bounded concurrency" {
+    let out = provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_bounded(12, 4, |i: u64| -> u64 {
+            i * i + 1
+        })
+    }
+    assert out.len() == 12
+    for i in 0..12 {
+        assert out[i] == i * i + 1
+    }
+}

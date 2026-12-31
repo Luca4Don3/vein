@@ -56,19 +56,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
             return 1
         },
     }
-    let tables_opt: Option<ExternalTables> = try { .Some(load_external_tables(cfg)?) } catch {
-        ConfigError { msg } => {
-            std.sys.Stdio.eprintln("vein: $msg")
-            return 1
-        },
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("vein: external table $path ($kind)")
-            return 1
-        },
-        std.Malformed { at } => {
-            std.sys.Stdio.eprintln("vein: bad CIDR at $at")
-            return 1
-        },
+    let tables_opt: Option<ExternalTables> = provide { std.tasks.PoolTasks } {
+        try { .Some(load_external_tables(cfg)?) } catch {
+            ConfigError { msg } => {
+                std.sys.Stdio.eprintln("vein: $msg")
+                return 1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("vein: external table $path ($kind)")
+                return 1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("vein: bad CIDR at $at")
+                return 1
+            },
+        }
     }
     let .Some(tables) = tables_opt else { return 1 }
     warn_insecure(cfg)
@@ -108,7 +110,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         let _ = watch(mut poll, bfd.raw_fd(), TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
     }
     srv.logger.log(.Info, "vein: ready (mode=${srv.pm.mode.name()})")
-    let code = run(mut srv, mut poll, move sigs)
+    let code = provide { std.tasks.PoolTasks } {
+        run(mut srv, mut poll, move sigs)
+    }
     std.sys.Poll.close(mut poll) ?? ()
     code
 }

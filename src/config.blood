@@ -420,7 +420,7 @@ priv fn parse_geosite_dat_file(file: str) -> Option<Map<str, GeoSiteTable>> need
 }
 
 /// Load all configured GEOIP CIDR/MMDB tables, GEOSITE tables, and external rule providers.
-pub fn load_external_tables(cfg: Config) -> ExternalTables needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } fails { ConfigError, std.sys.IoError, std.Malformed } {
+pub fn load_external_tables(cfg: Config) -> ExternalTables needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let geo: Map<str, Vec<Cidr>> = Map.new()
     let mmdbs: Vec<Mmdb> = []
     for tag in cfg.geoip.keys_view() {
@@ -460,24 +460,40 @@ pub fn load_external_tables(cfg: Config) -> ExternalTables needs { std.sys.Fs, s
         }
     }
     let providers: Map<str, RuleProviderData> = Map.new()
+    let remote_specs: Vec<ProviderFetchSpec> = []
+    let remote_behaviors: Vec<str> = []
     for pname in cfg.rule_providers.keys_view() {
         let pcfg = cfg.rule_providers.get_cloned(pname) ?? RuleProviderCfg {}
         let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { "file" })
-        let text = if kind == "file" {
-            std.sys.Fs.read_text(pcfg.path)?
+        if kind == "file" {
+            let text = std.sys.Fs.read_text(pcfg.path)?
+            let data = parse_rule_provider(pcfg.behavior, text, geo)?
+            providers.insert(ascii_lower(pname), data)
         } else if kind == "http" || kind == "https" {
             if pcfg.url.trim().len() == 0 {
                 fail ConfigError { msg: "rule provider $pname: url is required" }
             }
-            let .Some(text) = fetch_text_cached(pcfg.url, pcfg.ca, pcfg.path.trim()) else {
-                fail ConfigError { msg: "rule provider $pname: fetch failed and no cache" }
-            }
-            text
+            remote_specs.push(ProviderFetchSpec {
+                name: pname.clone(),
+                url: pcfg.url.clone(),
+                ca: pcfg.ca.clone(),
+                cache_path: pcfg.path.trim().clone(),
+            })
+            remote_behaviors.push(pcfg.behavior.clone())
         } else {
             fail ConfigError { msg: "rule provider $pname: unsupported type ${pcfg.type}" }
         }
-        let data = parse_rule_provider(pcfg.behavior, text, geo)?
-        providers.insert(ascii_lower(pname), data)
+    }
+    if remote_specs.len() > 0 {
+        let fetched = fetch_providers_parallel(remote_specs, 4)
+        for i in 0..remote_specs.len() {
+            let spec = remote_specs[i]
+            let .Some(text) = fetched[i] else {
+                fail ConfigError { msg: "rule provider ${spec.name}: fetch failed and no cache" }
+            }
+            let data = parse_rule_provider(remote_behaviors[i], text, geo)?
+            providers.insert(ascii_lower(spec.name), data)
+        }
     }
     ExternalTables { geo: geo, mmdbs: mmdbs, geosites: geosites, providers: providers }
 }
