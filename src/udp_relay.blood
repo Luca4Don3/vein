@@ -111,7 +111,47 @@ pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool nee
     true
 }
 
-/// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, and SS AEAD UDP).
+/// Establish a SOCKS5 TCP control association for upstream `UDP ASSOCIATE`.
+/// Returns `(ctrl_tcp_fd, relay_udp_addr)` on success.
+priv fn open_upstream_socks_udp(server_addr: std.sys.SocketAddr, user: str, pass: str, timeout_ms: u64) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
+    let sec = if timeout_ms >= 1000 { (timeout_ms / 1000).to_i64() } else { 3 }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.os.tcp_connect_addr(server_addr, .Some(std.os.Timespec { sec: sec, nsec: 0 }))?)
+    } catch { _ => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let want_auth = user.len() > 0
+    let ok = try { std.sys.Net.send(fd, client_greeting(want_auth))?; true } catch { _ => false }
+    if !ok { std.sys.Net.close_quiet(fd); return .None }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let got = try { std.sys.Net.recv_upto(fd, mut buf, 2)? } catch { _ => 0 }
+    if got < 2 { std.sys.Net.close_quiet(fd); return .None }
+    let .Some(method) = parse_method(buf.view_of()) else { std.sys.Net.close_quiet(fd); return .None }
+    if method == 2 {
+        if !want_auth { std.sys.Net.close_quiet(fd); return .None }
+        let ok2 = try { std.sys.Net.send(fd, client_auth(user, pass))?; true } catch { _ => false }
+        if !ok2 { std.sys.Net.close_quiet(fd); return .None }
+        buf.clear()
+        let got2 = try { std.sys.Net.recv_upto(fd, mut buf, 2)? } catch { _ => 0 }
+        if got2 < 2 || buf.byte(1) != 0 { std.sys.Net.close_quiet(fd); return .None }
+    } else if method != 0 {
+        std.sys.Net.close_quiet(fd)
+        return .None
+    }
+    let ok3 = try { std.sys.Net.send(fd, client_udp_associate())?; true } catch { _ => false }
+    if !ok3 { std.sys.Net.close_quiet(fd); return .None }
+    buf.clear()
+    let got3 = try { std.sys.Net.recv_upto(fd, mut buf, 32)? } catch { _ => 0 }
+    if got3 < 10 { std.sys.Net.close_quiet(fd); return .None }
+    let .Some(relay) = parse_udp_associate_reply(buf.view_of(), server_addr.ip()) else {
+        std.sys.Net.close_quiet(fd)
+        return .None
+    }
+    let raw = std.os.into_raw(move fd)
+    let _ = set_nonblocking_raw(raw)
+    .Some((raw, relay))
+}
+
+/// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, SS AEAD UDP, and upstream SOCKS5 UDP).
 pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
@@ -221,7 +261,43 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                             udp_drop(mut srv, mut s, out.name, "unsupported Shadowsocks cipher")
                         }
                     },
-                    .Socks5 | .Http | .Vless | .Trojan => {
+                    .Socks5 => {
+                        if resolve_addr(out.server, out.port, mut srv.resolve_cache) is .Some(socks_addr) {
+                            if s.udp_socks_ctrl_fd < 0 || s.udp_socks_name != out.name {
+                                if s.udp_socks_ctrl_fd >= 0 {
+                                    close_raw(s.udp_socks_ctrl_fd)
+                                    s.udp_socks_ctrl_fd = -1
+                                    s.udp_socks_relay = .None
+                                    s.udp_socks_name = ""
+                                }
+                                if open_upstream_socks_udp(socks_addr, out.user, out.pass, srv.cfg.timeouts.connect_ms) is .Some((ctrl_fd, relay_addr)) {
+                                    s.udp_socks_ctrl_fd = ctrl_fd
+                                    s.udp_socks_relay = .Some(relay_addr)
+                                    s.udp_socks_name = out.name.clone()
+                                }
+                            }
+                            if s.udp_socks_relay is .Some(relay_addr) {
+                                if !ensure_udp_upstream(mut poll, mut s, relay_addr.ip() is .V6(_)) {
+                                    udp_drop(mut srv, mut s, out.name, "cannot bind upstream socket")
+                                } else {
+                                    s.udp_ss_addr = .None
+                                    s.udp_dests.clear()
+                                    let payload = raw[pkt.payload_offset..]
+                                    let wrapped = build_udp_packet_dest(dest.host, dest.port, dest.ip, payload)
+                                    let uf = std.os.from_raw(s.udp_up_fd)
+                                    let sent = try { std.sys.Net.send_to(uf, relay_addr, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                                    let _ = std.os.into_raw(move uf)
+                                    srv.stats.up_bytes += sent
+                                    s.up_bytes += sent
+                                }
+                            } else {
+                                udp_drop(mut srv, mut s, out.name, "upstream SOCKS5 UDP ASSOCIATE failed")
+                            }
+                        } else {
+                            udp_drop(mut srv, mut s, out.name, "cannot resolve SOCKS5 server")
+                        }
+                    },
+                    .Http | .Vless | .Trojan => {
                         udp_drop(mut srv, mut s, out.name, "outbound does not support UDP")
                     },
                 }
@@ -252,10 +328,15 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
             } else {
                 false
             }
+            let is_socks = if s.udp_socks_relay is .Some(sr_addr) {
+                source == sr_addr.text()
+            } else {
+                false
+            }
             if s.udp_peer is .Some(peer) {
                 // Only accept replies from an address this session actually
                 // contacted; otherwise any host could inject UDP payloads.
-                if !is_ss && !s.udp_dests.contains(source) {
+                if !is_ss && !is_socks && !s.udp_dests.contains(source) {
                     srv.sessions.insert(id, s)
                     return
                 }
@@ -271,6 +352,15 @@ pub fn on_udp_upstream(mut srv: Server, id: u64) needs { std.sys.Net, std.sys.Cl
                         let _ = sent
                         srv.stats.down_bytes += wrapped.len()
                         s.down_bytes += wrapped.len()
+                    }
+                } else if is_socks {
+                    if parse_udp_packet(raw) is .Some(_) {
+                        let cf = std.os.from_raw(s.udp_client_fd)
+                        let sent = try { std.sys.Net.send_to(cf, peer, raw)? } catch { std.sys.IoError { .. } => 0 }
+                        let _ = std.os.into_raw(move cf)
+                        let _ = sent
+                        srv.stats.down_bytes += raw.len()
+                        s.down_bytes += raw.len()
                     }
                 } else {
                     let wrapped = build_udp_packet(info.addr, raw)

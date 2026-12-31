@@ -32,9 +32,9 @@ fetches use the same early, unaudited Blood TLS stack over HTTPS.
     (headers are rewritten to origin form; `Proxy-*` headers are stripped).
   - SOCKS5: `CONNECT` and `UDP ASSOCIATE` (`CMD=3`, with Fake-IP reverse lookup
     and `NETWORK=udp` rule matching) for IPv4, IPv6 and domain targets; optional
-    RFC 1929 user/pass authentication. UDP is relayed only by `direct` and
-    Shadowsocks AEAD-1; flows routed to an outbound without UDP support are
-    dropped (fail closed), never sent directly.
+    RFC 1929 user/pass authentication. UDP is relayed by `direct`, upstream
+    `socks5` (`UDP ASSOCIATE`), and Shadowsocks AEAD-1; flows routed to an
+    outbound without UDP support are dropped (fail closed), never sent directly.
   - `redirect` / `tproxy`: Linux transparent listeners. `redirect` reads the
     original destination with `SO_ORIGINAL_DST`; `tproxy` creates an
     `IP_TRANSPARENT` listener and reads the original destination with
