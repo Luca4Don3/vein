@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+test "deterministic simulation: fallback failover, url-test tolerance and ResolveCache TTL" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cfgs: Vec<OutboundCfg> = [
+            OutboundCfg { name: "hk", kind: "socks5", server: "10.0.0.1", port: 1080 },
+            OutboundCfg { name: "jp", kind: "socks5", server: "10.0.0.2", port: 1080 },
+            OutboundCfg { name: "sg", kind: "socks5", server: "10.0.0.3", port: 1080 },
+        ]
+        let outs = build_outbounds(cfgs)
+        let groups: Vec<ProxyGroupCfg> = [
+            ProxyGroupCfg { name: "FB", kind: "fallback", proxies: ["hk", "jp", "sg"] },
+            ProxyGroupCfg { name: "AUTO", kind: "url-test", proxies: ["hk", "jp", "sg"], tolerance_ms: 50 },
+        ]
+        let pm = build_proxy_manager(groups, outs, "rule")?
+
+        // Initial state: fallback picks first healthy member ("hk")
+        assert pm.resolve("FB", "example.com", outs).0.name == "hk"
+
+        // Record latencies: hk=120ms, jp=40ms, sg=200ms -> AUTO picks jp
+        let t0 = now_ms()
+        pm.record_success("hk", 120, t0)
+        pm.record_success("jp", 40, t0)
+        pm.record_success("sg", 200, t0)
+        assert pm.resolve("AUTO", "example.com", outs).0.name == "jp"
+
+        // Simulate virtual time advance + hk failure -> FB fails over to jp
+        std.tasks.sleep(std.time.seconds(5))?
+        let t1 = now_ms()
+        pm.record_failure("hk", t1)
+        assert pm.resolve("FB", "example.com", outs).0.name == "jp"
+
+        // Simulate hk recovery -> FB returns to hk
+        std.tasks.sleep(std.time.seconds(60))?
+        let t2 = now_ms()
+        pm.record_success("hk", 30, t2)
+        assert pm.resolve("FB", "example.com", outs).0.name == "hk"
+
+        // ResolveCache TTL aging across simulated timestamps
+        let rc = ResolveCache.new(60_000, 16)
+        rc.put("api.example.com", "93.184.216.34", 1000)
+        assert rc.get("api.example.com", 30_000) is .Some(_)
+        assert rc.get("api.example.com", 61_000) is .None
+    }
+}

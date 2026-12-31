@@ -19,9 +19,46 @@ pub fn is_dumpable() -> bool needs { LinuxPrctl } {
     LinuxPrctl.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0
 }
 
+/// Scrub secret fields (`api_secret`, inbound/outbound passwords and UUIDs) from a `Config`.
+pub fn wipe_config_secrets(mut cfg: Config) {
+    cfg.api_secret = ""
+    for i in 0..cfg.inbounds.len() {
+        cfg.inbounds[i].pass = ""
+    }
+    for i in 0..cfg.outbounds.len() {
+        cfg.outbounds[i].pass = ""
+        cfg.outbounds[i].uuid = ""
+    }
+}
+
+/// Scrub secret fields (`pass`, `uuid`) from active `Outbound` entries.
+pub fn wipe_outbound_secrets(mut outs: Vec<Outbound>) {
+    for i in 0..outs.len() {
+        outs[i].pass = ""
+        outs[i].uuid = ""
+    }
+}
+
 test "prctl PR_SET_DUMPABLE disables core dumps" {
     provide { LinuxPrctl } {
         assert disable_core_dumps()
         assert !is_dumpable()
     }
+}
+
+test "wipe_config_secrets and wipe_outbound_secrets clear credentials" {
+    let cfg = Config {
+        api_secret: "top-secret",
+        inbounds: [InboundCfg { name: "in", kind: "mixed", listen: "127.0.0.1", port: 7890, username: "u", pass: "in-pw" }],
+        outbounds: [OutboundCfg { name: "v", kind: "vless", server: "127.0.0.1", port: 443, pass: "out-pw", uuid: "550e8400-e29b-41d4-a716-446655440000" }],
+    }
+    let outs = build_outbounds(cfg.outbounds)
+    wipe_config_secrets(mut cfg)
+    wipe_outbound_secrets(mut outs)
+    assert cfg.api_secret == ""
+    assert cfg.inbounds[0].pass == ""
+    assert cfg.outbounds[0].pass == ""
+    assert cfg.outbounds[0].uuid == ""
+    assert outs[0].pass == ""
+    assert outs[0].uuid == ""
 }

@@ -300,11 +300,11 @@ documented no-op because resolution-before-routing never happens.
 
 `geoip` values name entries in the top-level `geoip` map. Each file is either a
 plain-text list of CIDRs (one per line; `#` comments and blank lines are
-ignored) or a v2fly-style `geoip.dat` protobuf file (auto-detected by `.dat`
-suffix; all country codes inside the file are loaded into the `IpSet` lookup
-tables). The files are re-read on `SIGHUP` / `PUT /configs`. The bundled
-`geoip/cn.txt` is a placeholder; supply a real list or `geoip.dat` for
-production-like use.
+ignored), a v2fly-style `geoip.dat` protobuf file (`.dat`, parsed zero-copy via
+`std.os.mmap_ro`), or a MaxMind DB v2 `Country.mmdb` file (`.mmdb`, auto-detected
+by suffix and queried directly for `GEOIP,<CC>` rules). The files are re-read on
+`SIGHUP` / `PUT /configs`. The bundled `geoip/cn.txt` is a placeholder; supply a
+real list, `geoip.dat`, or `Country.mmdb` for production-like use.
 
 `geosite` values name categories from files in the top-level `geosite` map
 (each file is a v2fly-style `geosite.dat` protobuf containing one or more

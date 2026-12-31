@@ -56,7 +56,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
             return 1
         },
     }
-    let tables_opt: Option<(Map<str, Vec<Cidr>>, Map<str, GeoSiteTable>, Map<str, RuleProviderData>)> = try { .Some(load_external_tables(cfg)?) } catch {
+    let tables_opt: Option<ExternalTables> = try { .Some(load_external_tables(cfg)?) } catch {
         ConfigError { msg } => {
             std.sys.Stdio.eprintln("vein: $msg")
             return 1
@@ -72,9 +72,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
     }
     let .Some(tables) = tables_opt else { return 1 }
     warn_insecure(cfg)
-    let geo = tables.0
-    let geosites = tables.1
-    let providers = tables.2
     let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("vein: poll: $kind")
@@ -82,7 +79,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         },
     }
     let .Some(poll) = poll_opt else { return 1 }
-    let server_opt: Option<Server> = try { .Some(start(cfg, move geo, move geosites, move providers, mut poll)?) } catch {
+    let server_opt: Option<Server> = try { .Some(start(cfg, move tables, mut poll)?) } catch {
         ConfigError { msg } => {
             std.sys.Stdio.eprintln("vein: $msg")
             std.sys.Poll.close(mut poll) ?? ()

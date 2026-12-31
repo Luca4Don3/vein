@@ -68,8 +68,10 @@ so the group set can change without changing the proxy protocol.
   credentials.
 - Core dumps are disabled on startup via `prctl(PR_SET_DUMPABLE, 0)` for both
   the main engine and `--tls-bridge` children (`src/hardening.blood`).
-- Configuration strings are not yet fully wiped; this is a known gap. Keep
-  config files mode 0600.
+- Config/outbound secret fields (`api_secret`, `pass`, `uuid`) are scrubbed on
+  shutdown and hot-reload (`wipe_config_secrets` / `wipe_outbound_secrets`),
+  though immutable `str` backing allocations are not yet guaranteed to be
+  zeroed in place; keep config files mode 0600.
 
 ### 4. Replay and timestamps
 
