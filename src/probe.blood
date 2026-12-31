@@ -241,7 +241,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
     let use_bridge = (ob.kind is .Trojan || (ob.kind is .Vless && ob.tls)) && is_http
     if use_bridge {
         let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
-        let bridge_opt = spawn_tls_bridge(addr, sni, ob.ca.clone())
+        let bridge_opt = spawn_tls_bridge_alpn(addr, sni, ob.ca.clone(), ob.alpn.clone())
         let .Some(bridge_fds) = bridge_opt else {
             srv.pm.record_failure(ob.name, now)
             finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"bridge spawn failed\"}")

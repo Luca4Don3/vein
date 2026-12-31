@@ -9,11 +9,12 @@ pub struct TlsBridgeJob {
     pub addr: std.sys.SocketAddr
     pub sni: str
     pub ca: str
+    pub alpn: Vec<str>
 }
 
 /// Allocate Unix socketpairs and enqueue an in-process TLS bridge job onto `sink`.
 /// Returns `(parent_io_fd, parent_ctrl_fd)` on success, closing all fds on failure.
-pub fn tls_worker_submit(sink: std.sync.Sink<TlsBridgeJob>, addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(i32, i32)> needs { std.sys.Net, std.os.Libc } {
+pub fn tls_worker_submit(sink: std.sync.Sink<TlsBridgeJob>, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> Option<(i32, i32)> needs { std.sys.Net, std.os.Libc } {
     let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
     let .Some((parent_fd, child_fd)) = pair_opt else { return .None }
     let ctrl_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
@@ -32,6 +33,7 @@ pub fn tls_worker_submit(sink: std.sync.Sink<TlsBridgeJob>, addr: std.sys.Socket
         addr: addr,
         sni: sni.clone(),
         ca: ca.clone(),
+        alpn: alpn.clone(),
     }
     match sink.try_send(move job) {
         .Ok(()) => .Some((parent_raw, ctrl_parent_raw)),
@@ -51,7 +53,7 @@ pub fn run_tls_worker_loop(ch: std.sync.Channel<TlsBridgeJob>) needs { std.tasks
     loop {
         let got: Option<TlsBridgeJob> = try { .Some(ch.recv()?) } catch { _ => .None }
         let .Some(job) = got else { break }
-        let _ = run_tls_bridge_inproc(job.child_fd, job.ctrl_fd, job.addr, job.sni, job.ca)
+        let _ = run_tls_bridge_inproc(job.child_fd, job.ctrl_fd, job.addr, job.sni, job.ca, job.alpn)
     }
 }
 
@@ -71,7 +73,7 @@ test "in-process PoolTasks TLS channel submit and clean structured shutdown" {
                     let _ = handled.fetch_add(1u64, .SeqCst)
                 }
             }
-            let .Some((pfd, cfd)) = tls_worker_submit(sink, addr, "example.com", "") else {
+            let .Some((pfd, cfd)) = tls_worker_submit(sink, addr, "example.com", "", ["h2"]) else {
                 std.sync.Sink.close(sink)
                 std.sync.Sink.release(move sink)
                 std.tasks.Task.join_ok(move worker)

@@ -164,3 +164,17 @@ pub fn bench_domain_trie_lookup(mut b: std.perf.Bencher) -> u64 {
     }
     hits
 }
+
+pub fn bench_geosite_trie(mut b: std.perf.Bencher) -> u64 {
+    let t = GeoSiteTable.empty()
+    for i in 0..1000 {
+        let _ = t.trie.insert("+.site${i}.example.net")
+    }
+    let hits: u64 = 0
+    while b.step() {
+        if t.hits_lower("cdn.site777.example.net") {
+            hits = hits.wrapping_add(1)
+        }
+    }
+    hits
+}

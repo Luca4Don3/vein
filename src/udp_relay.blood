@@ -4,6 +4,7 @@ namespace vein
 pub const TOKEN_UDP_CLIENT: u64 = 1 << 60
 pub const TOKEN_UDP_UPSTREAM: u64 = 1 << 59
 pub const TOKEN_UDP_VLESS: u64 = 1 << 56
+pub const TOKEN_UDP_TROJAN: u64 = 1 << 55
 
 priv fn bind_ephemeral_udp(addr: std.sys.SocketAddr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net, std.os.Libc } {
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.bind_udp(addr)?) } catch { std.sys.IoError { .. } => .None }
@@ -396,7 +397,51 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                             udp_drop(mut srv, mut s, out.name, "cannot resolve VLESS server")
                         }
                     },
-                    .Http | .Trojan => {
+                    .Trojan => {
+                        if resolve_addr_cached(out.server, out.port, mut srv.resolve_cache, now_ms()) is .Some(tr_addr) {
+                            let payload = raw[pkt.payload_offset..]
+                            let fresh = s.udp_trojan_fd < 0 || s.udp_trojan_name != out.name
+                            if fresh {
+                                close_trojan_udp(mut poll, mut s)
+                                let sni = if out.sni.len() > 0 { out.sni.clone() } else { out.server.clone() }
+                                if spawn_tls_bridge(tr_addr, sni, out.ca) is .Some((tfd, tctrl)) {
+                                    if !watch(mut poll, tfd, TOKEN_UDP_TROJAN | s.id, std.sys.Interest.of(.Readable)) {
+                                        close_raw(tfd)
+                                        if tctrl >= 0 { close_raw(tctrl) }
+                                        udp_drop(mut srv, mut s, out.name, "cannot watch Trojan UDP stream")
+                                    } else {
+                                        s.udp_trojan_fd = tfd
+                                        s.udp_trojan_ctrl = tctrl
+                                        s.udp_trojan_buf.clear()
+                                        s.udp_trojan_name = out.name.clone()
+                                        let frame = std.bytes.Bytes.with_capacity(payload.len() + 32)
+                                        if trojan_encode_udp_packet(dest.host, dest.port, payload, mut frame) {
+                                            let init = trojan_udp_request(out.pass, dest.host, dest.port, frame.view_of())
+                                            let tf = std.os.from_raw(tfd)
+                                            let sent = try { std.sys.Net.send(tf, init.view_of())?; init.len() } catch { _ => 0 }
+                                            let _ = std.os.into_raw(move tf)
+                                            srv.stats.up_bytes += sent
+                                            s.up_bytes += sent
+                                        }
+                                    }
+                                } else {
+                                    udp_drop(mut srv, mut s, out.name, "cannot open Trojan TLS bridge for UDP")
+                                }
+                            } else {
+                                let frame = std.bytes.Bytes.with_capacity(payload.len() + 32)
+                                if trojan_encode_udp_packet(dest.host, dest.port, payload, mut frame) {
+                                    let tf = std.os.from_raw(s.udp_trojan_fd)
+                                    let sent = try { std.sys.Net.send(tf, frame.view_of())?; frame.len() } catch { _ => 0 }
+                                    let _ = std.os.into_raw(move tf)
+                                    srv.stats.up_bytes += sent
+                                    s.up_bytes += sent
+                                }
+                            }
+                        } else {
+                            udp_drop(mut srv, mut s, out.name, "cannot resolve Trojan server")
+                        }
+                    },
+                    .Http => {
                         udp_drop(mut srv, mut s, out.name, "outbound does not support UDP")
                     },
                 }
@@ -498,7 +543,7 @@ priv fn close_vless_udp(mut poll: std.sys.Poller, mut s: Session) needs { std.sy
 priv fn open_vless_udp_stream(out: Outbound, server_addr: std.sys.SocketAddr, timeout_ms: u64) -> Option<(i32, i32)> needs { std.sys.Net, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     if out.tls {
         let sni = if out.sni.len() > 0 { out.sni.clone() } else { out.server.clone() }
-        return spawn_tls_bridge(server_addr, sni, out.ca)
+        return spawn_tls_bridge_alpn(server_addr, sni, out.ca, out.alpn)
     }
     let sec = if timeout_ms >= 1000 { (timeout_ms / 1000).to_i64() } else { 3 }
     let fd_opt: Option<std.os.Fd> = try {
@@ -550,6 +595,68 @@ pub fn on_udp_vless(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { 
         .Blocked => (),
         .Ended | .Failed => {
             close_vless_udp(mut poll, mut s)
+        },
+    }
+    srv.sessions.insert(id, s)
+}
+
+priv fn close_trojan_udp(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll, std.sys.Net } {
+    if s.udp_trojan_fd >= 0 {
+        unwatch(mut poll, s.udp_trojan_fd)
+        close_raw(s.udp_trojan_fd)
+        s.udp_trojan_fd = -1
+    }
+    if s.udp_trojan_ctrl >= 0 {
+        close_raw(s.udp_trojan_ctrl)
+        s.udp_trojan_ctrl = -1
+    }
+    s.udp_trojan_buf.clear()
+    s.udp_trojan_name = ""
+}
+
+/// Forward framed Trojan UDP-over-TLS replies back to the SOCKS5 UDP client.
+pub fn on_udp_trojan(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let held = srv.sessions.remove(id)
+    let .Some(sess) = held else { return }
+    let s = sess
+    if s.udp_trojan_fd < 0 || s.udp_client_fd < 0 {
+        srv.sessions.insert(id, s)
+        return
+    }
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let res = recv_into(s.udp_trojan_fd, mut chunk, 16384)
+    match res {
+        .Moved(n) => {
+            if n > 0 {
+                s.last_ms = now_ms()
+                s.udp_trojan_buf.push_bytes(chunk.view_of())
+                loop {
+                    match trojan_decode_udp_packet(s.udp_trojan_buf.view_of()) {
+                        .NeedMore => break,
+                        .Invalid => {
+                            close_trojan_udp(mut poll, mut s)
+                            break
+                        },
+                        .Packet(pkt) => {
+                            if s.udp_peer is .Some(peer) {
+                                let payload = s.udp_trojan_buf.view_of()[pkt.payload_start..(pkt.payload_start + pkt.payload_len)]
+                                let wrapped = build_udp_packet_dest(pkt.host, pkt.port, pkt.ip, payload)
+                                let cf = std.os.from_raw(s.udp_client_fd)
+                                let sent = try { std.sys.Net.send_to(cf, peer, wrapped)? } catch { std.sys.IoError { .. } => 0 }
+                                let _ = std.os.into_raw(move cf)
+                                let _ = sent
+                                srv.stats.down_bytes += wrapped.len()
+                                s.down_bytes += wrapped.len()
+                            }
+                            s.udp_trojan_buf.consume(pkt.consumed)
+                        },
+                    }
+                }
+            }
+        },
+        .Blocked => (),
+        .Ended | .Failed => {
+            close_trojan_udp(mut poll, mut s)
         },
     }
     srv.sessions.insert(id, s)

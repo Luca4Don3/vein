@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Look up `host` in static `dns.hosts` (exact match or wildcard pattern).
+pub fn lookup_static_host(hosts: Map<str, str>, host: str) -> Option<std.sys.IpAddr> {
+    let low = ascii_lower(host.trim())
+    if low.len() == 0 {
+        return .None
+    }
+    if hosts.get_view(low) is .Some(val) {
+        if parse_ip(val) is .Some(ip) {
+            return .Some(ip)
+        }
+    }
+    for k in hosts.keys_view() {
+        if (k.contains("*") || k.contains("?") || k.starts_with("+.") || k.starts_with(".")) && wildcard_match(low, k) {
+            if hosts.get_view(k) is .Some(val) {
+                if parse_ip(val) is .Some(ip) {
+                    return .Some(ip)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve `host` with a hard timeout using Blood's `std.tasks.with_timeout`
+/// so a stalled system DNS query cannot block indefinitely.
+pub fn resolve_host_bounded(host: str, timeout_ms: u64) -> Option<std.sys.IpAddr> needs { std.tasks.Tasks, std.sys.Dns } {
+    if parse_ip(host) is .Some(ip) {
+        return .Some(ip)
+    }
+    let ms = if timeout_ms == 0 { 3000 } else { timeout_ms }
+    let list: Vec<str> = try {
+        with_timeout(std.time.millis(ms.to_i64())) {
+            try { std.sys.Dns.resolve(host)? } catch { _ => [] }
+        }
+    } catch {
+        std.tasks.Timeout { .. } => [],
+    }
+    for text in list {
+        if parse_ip(text) is .Some(ip) {
+            return .Some(ip)
+        }
+    }
+    .None
+}
+
+/// Resolve `(host, port)` checking:
+/// 1. Literal IP
+/// 2. Static `dns.hosts` (exact & wildcard, zero DNS syscall)
+/// 3. TTL-bounded `ResolveCache`
+/// 4. System DNS (`resolve_addr_cached`)
+pub fn resolve_addr_with_hosts(host: str, port: u16, hosts: Map<str, str>, mut cache: ResolveCache, now: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if parse_ip(host) is .Some(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    if lookup_static_host(hosts, host) is .Some(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    resolve_addr_cached(host, port, mut cache, now)
+}
+
+test "static hosts fast path resolves exact and wildcard entries without system DNS" {
+    let hosts: Map<str, str> = Map.new()
+    hosts.insert("router.lan", "192.168.1.1")
+    hosts.insert("*.corp.local", "10.20.30.40")
+    let .Some(ip1) = lookup_static_host(hosts, "ROUTER.LAN") else { assert false; return }
+    assert ip1.text() == "192.168.1.1"
+    let .Some(ip2) = lookup_static_host(hosts, "git.corp.local") else { assert false; return }
+    assert ip2.text() == "10.20.30.40"
+    assert lookup_static_host(hosts, "missing.example") is .None
+
+    let cache = ResolveCache.new(60_000, 16)
+    provide { std.sys.Host } {
+        let .Some(sa) = resolve_addr_with_hosts("router.lan", 443, hosts, mut cache, 1000) else { assert false; return }
+        assert sa.text() == "192.168.1.1:443"
+    }
+}
+
+test "resolve_host_bounded returns literal IP immediately under PoolTasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(ip) = resolve_host_bounded("127.0.0.1", 500) else { assert false; return }
+        assert ip.text() == "127.0.0.1"
+    }
+}

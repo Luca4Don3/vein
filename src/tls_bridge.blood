@@ -10,10 +10,36 @@ priv fn bridge_log(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("vein tls-bridge: $msg")
 }
 
-/// Spawn a one-connection TLS bridge child and return the parent end of its
-/// socketpair. The child holds all linear TLS state, so the main event loop only
-/// sees a plain full-duplex socket descriptor.
-pub fn spawn_tls_bridge(addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(i32, i32)> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.os.Libc } {
+pub fn format_alpn_csv(alpn: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for item in alpn {
+        let t = item.trim()
+        if t.len() == 0 { continue }
+        if !first { out.push_byte(',') }
+        out.push_str(t)
+        first = false
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_alpn_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if csv.trim().len() == 0 {
+        return out
+    }
+    for part in csv.split(",") {
+        let t = part.trim().clone()
+        if t.len() > 0 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Spawn a one-connection TLS bridge child with optional ALPN protocols and return
+/// the parent end of its socketpair.
+pub fn spawn_tls_bridge_alpn(addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> Option<(i32, i32)> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.os.Libc } {
     let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
     let .Some(pair) = pair_opt else { return .None }
     let (parent_fd, child_fd) = pair
@@ -42,7 +68,8 @@ pub fn spawn_tls_bridge(addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(
         close_raw(ctrl_child_raw)
         return .None
     }
-    let argv: Vec<str> = [exe.clone(), "--tls-bridge", "${child_raw}", "${ctrl_child_raw}", addr.text(), sni.clone(), ca.clone()]
+    let alpn_csv = format_alpn_csv(alpn)
+    let argv: Vec<str> = [exe.clone(), "--tls-bridge", "${child_raw}", "${ctrl_child_raw}", addr.text(), sni.clone(), ca.clone(), alpn_csv]
     let envp: Vec<str> = []
     let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.sys.SIG_IGN)
     let pid = std.sys.SpawnPid { value: 0 }
@@ -60,31 +87,37 @@ pub fn spawn_tls_bridge(addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(
     .Some((parent_raw, ctrl_parent_raw))
 }
 
-/// Entry point for `vein --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca]`.
+/// Spawn a one-connection TLS bridge child with default (empty) ALPN.
+pub fn spawn_tls_bridge(addr: std.sys.SocketAddr, sni: str, ca: str) -> Option<(i32, i32)> needs { std.sys.ProcSys, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    spawn_tls_bridge_alpn(addr, sni, ca, [])
+}
+
+/// Entry point for `vein --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca] [alpn_csv]`.
 pub fn run_tls_bridge(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     if args.len() < 5 {
-        bridge_log("usage: --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca]")
+        bridge_log("usage: --tls-bridge <fd> <ctrl-fd> <addr> <sni> [ca] [alpn_csv]")
         return 2
     }
     let fd_u64 = std.num.parse_u64(args[1]) ?? 0
     let ctrl_u64 = std.num.parse_u64(args[2]) ?? 0
     let sni = args[4].clone()
     let ca = if args.len() >= 6 { args[5].clone() } else { "" }
+    let alpn = if args.len() >= 7 { parse_alpn_csv(args[6]) } else { [] }
     let addr_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(args[3])?) } catch { _ => .None }
     let .Some(addr) = addr_opt else {
         bridge_log("bad target address ${args[3]}")
         return 2
     }
-    bridge_run(fd_u64.to_i32(), ctrl_u64.to_i32(), addr, sni, ca)
+    bridge_run(fd_u64.to_i32(), ctrl_u64.to_i32(), addr, sni, ca, alpn)
 }
 
 /// Run a single TLS bridge relay in-process (used by both `--tls-bridge` and
 /// the in-process `PoolTasks` TLS worker pool).
-pub fn run_tls_bridge_inproc(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
-    bridge_run(parent_raw, ctrl_raw, addr, sni, ca)
+pub fn run_tls_bridge_inproc(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    bridge_run(parent_raw, ctrl_raw, addr, sni, ca, alpn)
 }
 
-priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     if !set_nonblocking_raw(parent_raw) {
         bridge_log("cannot make parent socket nonblocking")
         close_raw(parent_raw)
@@ -155,7 +188,7 @@ priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni
     } else {
         tls.ServerName.Dns { name: ascii_lower(sni) }
     }
-    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: [] }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: alpn.clone() }
     let hs = tls.io.Handshake.client(cfg, std.os.from_raw(tls_raw), seed, std.sys.Clock.wall(), now_ms(), 10_000)
     let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
     let .Some(poll) = poll_opt else {
@@ -345,4 +378,12 @@ priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni
     close_raw(ctrl_raw)
     std.sys.Poll.close(mut poll) ?? ()
     if br_failed { 1 } else { 0 }
+}
+
+test "alpn csv formatting and parsing roundtrip" {
+    let csv = format_alpn_csv(["h2", "http/1.1", ""])
+    assert csv == "h2,http/1.1"
+    let parsed = parse_alpn_csv(" h2 , http/1.1 ")
+    assert parsed.len() == 2 && parsed[0] == "h2" && parsed[1] == "http/1.1"
+    assert parse_alpn_csv("").len() == 0
 }
