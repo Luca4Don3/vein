@@ -443,9 +443,10 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
   `direct` and Shadowsocks AEAD-1. Flows routed to `socks5`, `http`, `vless`,
   `trojan` or SS2022 are dropped (fail closed) instead of being sent directly; TPROXY UDP,
   upstream SOCKS5 UDP and a userspace TUN/TCP stack are future work.
-- Transparent original-destination decoding is IPv4-only. `redirect` is the
-  tested mode; `tproxy` is implemented but needs CAP_NET_ADMIN and an IPv4
-  policy-routing setup.
+- Transparent original-destination decoding supports both IPv4 (`SO_ORIGINAL_DST`
+  / `IP_TRANSPARENT`) and IPv6 (`IP6T_SO_ORIGINAL_DST` / `IPV6_TRANSPARENT`).
+  `redirect` is the tested mode; `tproxy` requires CAP_NET_ADMIN and policy
+  routing. TPROXY UDP remains future work.
 - Direct outbound dials resolve names with blocking `std.sys.Dns`, so one slow
   lookup can pause the single event loop. Proxied domains avoid this by
   delegating resolution to the upstream.
