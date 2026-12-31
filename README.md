@@ -293,6 +293,7 @@ documented no-op because resolution-before-routing never happens.
 | `src_port` | Client source port or `lo-hi` range. |
 | `in_name` / `in_type` | Inbound name or kind (`mixed`, `http`, ...). |
 | `network` | `tcp` or `udp` (TCP rules also apply to the initial handshake). |
+| `process_name` | Local Linux client process name (`PROCESS-NAME`), resolved lazily via `/proc/net/{tcp,tcp6,udp,udp6}` and `/proc/<pid>/comm` only when configured. |
 | `rule_set` | Name of a `rule_providers` entry. |
 | `match` | Always matches; normally the last rule. |
 

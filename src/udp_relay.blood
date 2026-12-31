@@ -112,7 +112,7 @@ pub fn start_udp_associate(mut poll: std.sys.Poller, mut s: Session) -> bool nee
 }
 
 /// Forward one SOCKS5 UDP datagram from client -> destination (applying Fake-IP, UDP rules, and SS AEAD UDP).
-pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     let held = srv.sessions.remove(id)
     let .Some(sess) = held else { return }
     let s = sess
@@ -145,16 +145,24 @@ pub fn on_udp_client(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs {
                 let dec = match srv.pm.mode {
                     .Direct => Decision { outbound: "direct", matched: "MODE,DIRECT" },
                     .Global => Decision { outbound: srv.pm.global_target.clone(), matched: "MODE,GLOBAL" },
-                    .Rule => decide_ctx(srv.rules, MatchContext {
-                        host: dest.host.clone(),
-                        dest_ip: dest.ip,
-                        src_ip: s.src_ip,
-                        port: dest.port,
-                        src_port: s.src_port,
-                        in_name: s.in_name.clone(),
-                        in_type: s.in_kind.name(),
-                        network: "udp",
-                    }),
+                    .Rule => {
+                        let pname = if srv.rules.has_process_rules {
+                            lookup_process_name(s.src_ip, s.src_port, "udp")
+                        } else {
+                            ""
+                        }
+                        decide_ctx(srv.rules, MatchContext {
+                            host: dest.host.clone(),
+                            dest_ip: dest.ip,
+                            src_ip: s.src_ip,
+                            port: dest.port,
+                            src_port: s.src_port,
+                            in_name: s.in_name.clone(),
+                            in_type: s.in_kind.name(),
+                            network: "udp",
+                            process_name: pname,
+                        })
+                    },
                 }
                 s.matched = dec.matched.clone()
                 let resolved = srv.pm.resolve(dec.outbound, dest.host, srv.outbounds)

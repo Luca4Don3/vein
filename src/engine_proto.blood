@@ -340,16 +340,24 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
     let dec = match srv.pm.mode {
         .Direct => Decision { outbound: "direct", matched: "MODE,DIRECT" },
         .Global => Decision { outbound: srv.pm.global_target.clone(), matched: "MODE,GLOBAL" },
-        .Rule => decide_ctx(srv.rules, MatchContext {
-            host: s.dest.host.clone(),
-            dest_ip: s.dest.ip,
-            src_ip: s.src_ip,
-            port: s.dest.port,
-            src_port: s.src_port,
-            in_name: s.in_name.clone(),
-            in_type: s.in_kind.name(),
-            network: "tcp",
-        }),
+        .Rule => {
+            let pname = if srv.rules.has_process_rules {
+                lookup_process_name(s.src_ip, s.src_port, "tcp")
+            } else {
+                ""
+            }
+            decide_ctx(srv.rules, MatchContext {
+                host: s.dest.host.clone(),
+                dest_ip: s.dest.ip,
+                src_ip: s.src_ip,
+                port: s.dest.port,
+                src_port: s.src_port,
+                in_name: s.in_name.clone(),
+                in_type: s.in_kind.name(),
+                network: "tcp",
+                process_name: pname,
+            })
+        },
     }
     s.matched = dec.matched.clone()
     let resolved = srv.pm.resolve(dec.outbound, s.dest.host, srv.outbounds)
