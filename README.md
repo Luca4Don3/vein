@@ -293,7 +293,7 @@ documented no-op because resolution-before-routing never happens.
 | `dst_port` | Destination port, also accepts `port`; single port or `lo-hi`. |
 | `domain_wildcard` | Mihomo-style wildcard (`*.`, `+.`, `**`, `?`). |
 | `src_port` | Client source port or `lo-hi` range. |
-| `in_name` / `in_type` | Inbound name or kind (`mixed`, `http`, ...). |
+| `in_name` / `in_type` / `in_user` | Inbound name, kind (`mixed`, `http`, ...), or authenticated username (`IN-USER`). |
 | `network` | `tcp` or `udp` (TCP rules also apply to the initial handshake). |
 | `process_name` | Local Linux client process name (`PROCESS-NAME`), resolved lazily via `/proc/net/{tcp,tcp6,udp,udp6}` and `/proc/<pid>/comm` only when configured. |
 | `rule_set` | Name of a `rule_providers` entry. |
