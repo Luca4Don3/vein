@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+priv fn proc_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_byte(s: str, at: u64) -> Option<u8> {
+    if at + 2 > s.len() {
+        return .None
+    }
+    let .Some(hi) = proc_hex_val(s.byte(at)) else { return .None }
+    let .Some(lo) = proc_hex_val(s.byte(at + 1)) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.len() == 0 || s.len() > 4 {
+        return .None
+    }
+    let acc: u16 = 0
+    for i in 0..s.len() {
+        let .Some(d) = proc_hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4) | d.to_u16()
+    }
+    .Some(acc)
+}
+
+/// Decode a Linux `/proc/net/tcp` or `/proc/net/tcp6` `HEXIP:HEXPORT` field.
+/// On little-endian Linux each 32-bit word of the IP address is byte-swapped.
+pub fn parse_proc_net_addr(field: str) -> Option<(std.sys.IpAddr, u16)> {
+    let colon = try { field.find(":")? } catch { std.NotFound { .. } => field.len() }
+    if colon == field.len() {
+        return .None
+    }
+    let hex_ip = field[0..colon]
+    let hex_port = field[(colon + 1)..]
+    let .Some(port) = parse_hex_u16(hex_port) else { return .None }
+    if hex_ip.len() == 8 {
+        let .Some(b0) = parse_hex_byte(hex_ip, 0) else { return .None }
+        let .Some(b1) = parse_hex_byte(hex_ip, 2) else { return .None }
+        let .Some(b2) = parse_hex_byte(hex_ip, 4) else { return .None }
+        let .Some(b3) = parse_hex_byte(hex_ip, 6) else { return .None }
+        let ip = std.sys.Ipv4Addr.from_octets([b3, b2, b1, b0])
+        .Some((.V4(ip), port))
+    } else if hex_ip.len() == 32 {
+        let oct = [0u8; 16]
+        for w in 0..4 {
+            let base = w * 8
+            let .Some(b0) = parse_hex_byte(hex_ip, base) else { return .None }
+            let .Some(b1) = parse_hex_byte(hex_ip, base + 2) else { return .None }
+            let .Some(b2) = parse_hex_byte(hex_ip, base + 4) else { return .None }
+            let .Some(b3) = parse_hex_byte(hex_ip, base + 6) else { return .None }
+            oct[w * 4] = b3
+            oct[w * 4 + 1] = b2
+            oct[w * 4 + 2] = b1
+            oct[w * 4 + 3] = b0
+        }
+        let ip = std.sys.Ipv6Addr.from_octets(oct)
+        .Some((.V6(ip), port))
+    } else {
+        .None
+    }
+}
+
+priv fn ip_matches_proc(target: std.sys.IpAddr, entry: std.sys.IpAddr) -> bool {
+    if target.text() == entry.text() {
+        return true
+    }
+    // Match IPv4 client against IPv4-mapped IPv6 socket (::ffff:a.b.c.d)
+    match (target, entry) {
+        (.V4(v4), .V6(v6)) => {
+            let o = v6.octets()
+            let mapped = o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0 && o[8] == 0 && o[9] == 0 && o[10] == 0xff && o[11] == 0xff
+            if !mapped { return false }
+            let v4o = v4.octets()
+            o[12] == v4o[0] && o[13] == v4o[1] && o[14] == v4o[2] && o[15] == v4o[3]
+        },
+        _ => false,
+    }
+}
+
+priv fn split_ws_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Find the socket inode in a `/proc/net/{tcp,tcp6,udp,udp6}` table for `(ip, port)`.
+pub fn proc_net_find_inode(table_text: str, ip: std.sys.IpAddr, port: u16) -> Option<u64> {
+    let first = true
+    for line in table_text.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let cols = split_ws_fields(line)
+        if cols.len() < 10 {
+            continue
+        }
+        let .Some((entry_ip, entry_port)) = parse_proc_net_addr(cols[1]) else { continue }
+        if entry_port == port && ip_matches_proc(ip, entry_ip) {
+            let inode_opt: Option<u64> = try { .Some(std.num.parse_u64(cols[9])?) } catch { _ => .None }
+            if inode_opt is .Some(ino) && ino > 0 {
+                return .Some(ino)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn proc_find_name_by_inode(inode: u64) -> Option<str> needs { std.sys.Fs } {
+    let want = "socket:[$inode]"
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list("/proc")?) } catch { _ => .None }
+    let .Some(entries) = entries_opt else { return .None }
+    for e in entries {
+        if !is_all_digits(e.name) {
+            continue
+        }
+        let fd_dir = "/proc/${e.name}/fd"
+        let fds_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(fd_dir)?) } catch { _ => .None }
+        let .Some(fds) = fds_opt else { continue }
+        for f in fds {
+            let link_opt: Option<str> = try { .Some(std.sys.Fs.read_link("$fd_dir/${f.name}")?) } catch { _ => .None }
+            if link_opt is .Some(target) && target == want {
+                let comm_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/${e.name}/comm")?) } catch { _ => .None }
+                if comm_opt is .Some(comm) {
+                    return .Some(comm.trim().clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve the local Linux process name owning `(src_ip, src_port)` for `tcp` or `udp`.
+/// Returns an empty string if the peer is remote, unreadable, or not found.
+pub fn lookup_process_name(src_ip: Option<std.sys.IpAddr>, src_port: u16, network: str) -> str needs { std.sys.Fs } {
+    let .Some(ip) = src_ip else { return "" }
+    if src_port == 0 {
+        return ""
+    }
+    let paths: Vec<str> = if ascii_lower(network) == "udp" {
+        match ip {
+            .V4(_) => ["/proc/net/udp", "/proc/net/udp6"],
+            .V6(_) => ["/proc/net/udp6"],
+        }
+    } else {
+        match ip {
+            .V4(_) => ["/proc/net/tcp", "/proc/net/tcp6"],
+            .V6(_) => ["/proc/net/tcp6"],
+        }
+    }
+    for p in paths {
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        let .Some(text) = text_opt else { continue }
+        if proc_net_find_inode(text, ip, src_port) is .Some(inode) {
+            if proc_find_name_by_inode(inode) is .Some(name) {
+                return name
+            }
+        }
+    }
+    ""
+}
+
+test "parse /proc/net/tcp and tcp6 addresses and find socket inode" {
+    let .Some((ip4, p4)) = parse_proc_net_addr("0100007F:1F90") else { assert false; return }
+    assert ip4.text() == "127.0.0.1" && p4 == 8080
+
+    let .Some((ip6, p6)) = parse_proc_net_addr("0000000000000000FFFF00000100007F:01BB") else { assert false; return }
+    assert p6 == 443
+    assert ip_matches_proc(.V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), ip6)
+
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:C350 0100007F:1ED2 01 00000000:00000000 00:00000000 00000000  1000        0 987654 1 0000000000000000\n"
+    let .Some(ino) = proc_net_find_inode(table, .V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), 50000) else { assert false; return }
+    assert ino == 987654
+    assert proc_net_find_inode(table, .V4(std.sys.Ipv4Addr.parse("127.0.0.1")?), 50001) is .None
+}
