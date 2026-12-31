@@ -107,6 +107,15 @@ pub fn hex_lower(bytes: [u8]) -> str {
 
 /// Build a Trojan CONNECT request: SHA224(hex(pass)) CRLF CMD=1 SOCKS5-addr CRLF payload.
 pub fn trojan_request(pass: str, host: str, port: u16, payload: [u8]) -> Vec<u8> {
+    trojan_request_cmd(pass, 1u8, host, port, payload)
+}
+
+/// Build a Trojan UDP ASSOCIATE request: SHA224(hex(pass)) CRLF CMD=3 SOCKS5-addr CRLF payload.
+pub fn trojan_udp_request(pass: str, host: str, port: u16, payload: [u8]) -> Vec<u8> {
+    trojan_request_cmd(pass, 3u8, host, port, payload)
+}
+
+priv fn trojan_request_cmd(pass: str, cmd: u8, host: str, port: u16, payload: [u8]) -> Vec<u8> {
     let digest = sha224(std.bytes.of_str(pass))
     let addr = ss_encode_addr(host, port)
     let out = std.bytes.Bytes.with_capacity(56 + addr.len() + payload.len() + 8)
@@ -115,11 +124,87 @@ pub fn trojan_request(pass: str, host: str, port: u16, payload: [u8]) -> Vec<u8>
         out.push_byte(hex_char(digest[i] & 15u8))
     }
     out.push_str("\r\n")
-    out.push_byte(1u8)
+    out.push_byte(cmd)
     out.push_bytes(addr.view_of())
     out.push_str("\r\n")
     out.push_bytes(payload)
     out.into_vec()
+}
+
+/// One decoded Trojan UDP-over-TCP datagram frame.
+pub struct TrojanUdpPacket {
+    pub host: str
+    pub port: u16
+    pub ip: Option<std.sys.IpAddr>
+    pub payload_start: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+pub enum TrojanUdpDecode {
+    NeedMore
+    Packet(TrojanUdpPacket)
+    Invalid
+}
+
+/// Encode one Trojan UDP datagram frame: `[ATYP][ADDR][PORT][Length:2 BE][\r\n][Payload]`.
+pub fn trojan_encode_udp_packet(host: str, port: u16, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if payload.len() > 65535 {
+        return false
+    }
+    let addr = ss_encode_addr(host, port)
+    out.push_bytes(addr.view_of())
+    out.push_u16_be(payload.len().to_u16())
+    out.push_str("\r\n")
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    true
+}
+
+/// Decode one Trojan UDP datagram frame from a stream buffer.
+pub fn trojan_decode_udp_packet(buf: [u8]) -> TrojanUdpDecode {
+    if buf.len() == 0 {
+        return .NeedMore
+    }
+    let atyp = buf[0]
+    let addr_end: u64 = if atyp == 1 {
+        7
+    } else if atyp == 4 {
+        19
+    } else if atyp == 3 {
+        if buf.len() < 2 {
+            return .NeedMore
+        }
+        let n = buf[1].to_u64()
+        if n == 0 {
+            return .Invalid
+        }
+        2 + n + 2
+    } else {
+        return .Invalid
+    }
+    if buf.len() < addr_end + 4 {
+        return .NeedMore
+    }
+    let .Some(addr) = ss_decode_addr(buf[0..addr_end]) else { return .Invalid }
+    let plen = ((buf[addr_end].to_u64()) << 8) | buf[addr_end + 1].to_u64()
+    if buf[addr_end + 2] != 13u8 || buf[addr_end + 3] != 10u8 {
+        return .Invalid
+    }
+    let payload_start = addr_end + 4
+    let total = payload_start + plen
+    if buf.len() < total {
+        return .NeedMore
+    }
+    .Packet(TrojanUdpPacket {
+        host: addr.host,
+        port: addr.port,
+        ip: addr.ip,
+        payload_start: payload_start,
+        payload_len: plen,
+        consumed: total,
+    })
 }
 
 test "sha224 standard vectors" {
@@ -139,4 +224,42 @@ test "trojan request carries sha224 auth and socks5 address" {
     assert req[72] == 1 && req[73] == 187
     assert req[74] == 13 && req[75] == 10
     assert bytes_text(req[76..]) == "hello"
+
+    let ureq = trojan_udp_request(pass, "1.1.1.1", 53, [])
+    assert ureq[58] == 3
+}
+
+test "trojan UDP packet framing roundtrip, fragmentation and negative checks" {
+    let wire = std.bytes.Bytes.new()
+    assert trojan_encode_udp_packet("1.1.1.1", 53, std.bytes.of_str("dns-q"), mut wire)
+    assert trojan_encode_udp_packet("dns.google", 5353, std.bytes.of_str("ok"), mut wire)
+    assert trojan_encode_udp_packet("2001:db8::1", 443, std.bytes.of_str("v6"), mut wire)
+
+    let v = wire.view_of()
+    // Partial prefix returns NeedMore
+    assert trojan_decode_udp_packet(v[0..5]) is .NeedMore
+    assert trojan_decode_udp_packet(v[0..12]) is .NeedMore
+
+    // Full decode of 3 consecutive frames
+    let .Packet(p1) = trojan_decode_udp_packet(v) else { assert false; return }
+    assert p1.host == "1.1.1.1" && p1.port == 53
+    assert bytes_text(v[p1.payload_start..(p1.payload_start + p1.payload_len)]) == "dns-q"
+
+    let v2 = v[p1.consumed..]
+    let .Packet(p2) = trojan_decode_udp_packet(v2) else { assert false; return }
+    assert p2.host == "dns.google" && p2.port == 5353
+    assert bytes_text(v2[p2.payload_start..(p2.payload_start + p2.payload_len)]) == "ok"
+
+    let v3 = v2[p2.consumed..]
+    let .Packet(p3) = trojan_decode_udp_packet(v3) else { assert false; return }
+    assert p3.host == "2001:db8::1" && p3.port == 443
+    assert bytes_text(v3[p3.payload_start..(p3.payload_start + p3.payload_len)]) == "v6"
+    assert p3.consumed == v3.len()
+
+    // Bad ATYP and corrupted CRLF are rejected
+    let bad_atyp: [u8; 4] = [9, 1, 2, 3]
+    assert trojan_decode_udp_packet(bad_atyp) is .Invalid
+    let bad_crlf = wire.into_vec()
+    bad_crlf[9] = 0x00u8
+    assert trojan_decode_udp_packet(bad_crlf) is .Invalid
 }

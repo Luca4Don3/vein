@@ -13,14 +13,11 @@ pub fn parse_vless_uuid(s: str) -> Option<[u8; 16]> {
     .Some(out)
 }
 
-/// Encode a VLESS v0 TCP request header followed by `initial_payload`.
-/// Wire format: `[ver=0][uuid:16][addons_len=0][cmd=1][port_be:2][atyp][addr][payload]`.
-/// Note: VLESS address types are 1 = IPv4, 2 = Domain, 3 = IPv6 (different from SOCKS5/SS!).
-pub fn vless_encode_request(uuid: [u8; 16], host: str, port: u16, initial_payload: [u8], mut out: std.bytes.Bytes) -> bool {
+priv fn vless_encode_header(uuid: [u8; 16], cmd: u8, host: str, port: u16, mut out: std.bytes.Bytes) -> bool {
     out.push_byte(0u8)
     out.push_bytes(uuid)
     out.push_byte(0u8)
-    out.push_byte(1u8)
+    out.push_byte(cmd)
     out.push_u16_be(port)
     if parse_ip(host) is .Some(ip) {
         match ip {
@@ -41,10 +38,56 @@ pub fn vless_encode_request(uuid: [u8; 16], host: str, port: u16, initial_payloa
         out.push_byte(host.len().to_u8())
         out.push_str(host)
     }
+    true
+}
+
+/// Encode a VLESS v0 TCP request header followed by `initial_payload`.
+/// Wire format: `[ver=0][uuid:16][addons_len=0][cmd=1][port_be:2][atyp][addr][payload]`.
+/// Note: VLESS address types are 1 = IPv4, 2 = Domain, 3 = IPv6 (different from SOCKS5/SS!).
+pub fn vless_encode_request(uuid: [u8; 16], host: str, port: u16, initial_payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !vless_encode_header(uuid, 1u8, host, port, mut out) {
+        return false
+    }
     if initial_payload.len() > 0 {
         out.push_bytes(initial_payload)
     }
     true
+}
+
+/// Encode a VLESS v0 UDP request header (`cmd=2`) with optional initial length-prefixed datagram.
+pub fn vless_encode_udp_request(uuid: [u8; 16], host: str, port: u16, initial_datagram: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !vless_encode_header(uuid, 2u8, host, port, mut out) {
+        return false
+    }
+    if initial_datagram.len() > 0 {
+        return vless_encode_udp_frame(initial_datagram, mut out)
+    }
+    true
+}
+
+/// Encode one VLESS UDP datagram frame: `[length: u16 BE][payload]`.
+pub fn vless_encode_udp_frame(payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if payload.len() > 65535 {
+        return false
+    }
+    out.push_u16_be(payload.len().to_u16())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    true
+}
+
+/// Decode one VLESS UDP datagram frame from a stream buffer.
+/// Returns `Some((payload_start, payload_len))` when a full frame is available.
+pub fn vless_decode_udp_frame(buf: [u8]) -> Option<(u64, u64)> {
+    if buf.len() < 2 {
+        return .None
+    }
+    let plen = ((buf[0].to_u64()) << 8) | buf[1].to_u64()
+    if buf.len() < 2 + plen {
+        return .None
+    }
+    .Some((2, plen))
 }
 
 /// Per-session VLESS v0 response header stripper.
@@ -133,4 +176,30 @@ test "vless response header stripping handles fragmentation and rejects bad vers
     let bad = VlessRx.new()
     let dump = std.bytes.Bytes.new()
     assert !bad.feed([1, 0], mut dump)
+}
+
+test "vless UDP request and datagram framing roundtrip" {
+    let .Some(uuid) = parse_vless_uuid("01020304-0506-0708-090a-0b0c0d0e0f10") else { assert false; return }
+    let req = std.bytes.Bytes.new()
+    assert vless_encode_udp_request(uuid, "8.8.8.8", 53, std.bytes.of_str("qry"), mut req)
+    let v = req.view_of()
+    // Header: 1(ver) + 16(uuid) + 1(addons) + 1(cmd=2) + 2(port) + 1(atyp=1) + 4(ip) = 26
+    assert v[18] == 2u8
+    let frames = v[26..]
+    assert vless_decode_udp_frame(frames[0..1]) is .None
+    assert vless_decode_udp_frame(frames[0..4]) is .None
+    let .Some((off, plen)) = vless_decode_udp_frame(frames) else { assert false; return }
+    assert off == 2 && plen == 3
+    assert bytes_text(frames[off..(off + plen)]) == "qry"
+
+    let multi = std.bytes.Bytes.new()
+    assert vless_encode_udp_frame(std.bytes.of_str("a"), mut multi)
+    assert vless_encode_udp_frame(std.bytes.of_str("bcde"), mut multi)
+    let mv = multi.view_of()
+    let .Some((o1, l1)) = vless_decode_udp_frame(mv) else { assert false; return }
+    assert bytes_text(mv[o1..(o1 + l1)]) == "a"
+    let mv2 = mv[(o1 + l1)..]
+    let .Some((o2, l2)) = vless_decode_udp_frame(mv2) else { assert false; return }
+    assert bytes_text(mv2[o2..(o2 + l2)]) == "bcde"
+    assert o2 + l2 == mv2.len()
 }
