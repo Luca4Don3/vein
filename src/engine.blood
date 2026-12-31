@@ -156,6 +156,7 @@ pub struct Server {
     pub next_id: u64,
     pub stats: Stats,
     pub buffer: u64,
+    pub kernel_caps: str,
 }
 
 pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> Session {
@@ -352,6 +353,7 @@ pub fn start(move cfg: Config, move tables: ExternalTables, mut poll: std.sys.Po
         next_id: 1,
         stats: new_stats(),
         buffer: buffer,
+        kernel_caps: "",
     }
 }
 

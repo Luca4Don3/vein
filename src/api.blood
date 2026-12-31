@@ -782,7 +782,11 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         return http_reply(mut s, 200, "OK", stats_json(srv))
     }
     if method == "GET" && path == "/version" {
-        return http_reply(mut s, 200, "OK", "{\"version\":\"0.3.0\",\"meta\":true,\"engine\":\"vein\"}")
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"version\":\"0.3.0\",\"meta\":true,\"engine\":\"vein\",\"caps\":")
+        json_escape(mut out, srv.kernel_caps)
+        out.push_byte('}')
+        return http_reply(mut s, 200, "OK", out.into_str_lossy())
     }
     if method == "GET" && path == "/traffic" {
         if ws_request_key(head_bytes) is .Some(ws_key) {

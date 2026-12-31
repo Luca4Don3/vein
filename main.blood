@@ -95,6 +95,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
     }
     let .Some(srv) = server_opt else { return 1 }
     srv.config_path = path
+    srv.kernel_caps = provide { std.sys.Caps.Live } { probe_kernel_caps() }
+    srv.logger.log(.Info, "vein: kernel caps: ${srv.kernel_caps}")
     let sig_opt: Option<std.sys.SignalWatcher> = try {
         .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
     } catch {

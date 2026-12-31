@@ -39,11 +39,24 @@ pub fn wipe_outbound_secrets(mut outs: Vec<Outbound>) {
     }
 }
 
+/// Probe live optional kernel capabilities (such as io_uring / kTLS) via Blood's `std.sys.Caps`.
+pub fn probe_kernel_caps() -> str needs { std.sys.Caps } {
+    let snap = std.sys.caps_snapshot()
+    std.sys.CapSnapshot.format(snap)
+}
+
 test "prctl PR_SET_DUMPABLE disables core dumps" {
     provide { LinuxPrctl } {
         assert disable_core_dumps()
         assert !is_dumpable()
     }
+}
+
+test "probe_kernel_caps formats live kernel capability snapshot" {
+    let summary = provide { std.sys.Caps.Live } {
+        probe_kernel_caps()
+    }
+    assert summary.len() > 0
 }
 
 test "wipe_config_secrets and wipe_outbound_secrets clear credentials" {
