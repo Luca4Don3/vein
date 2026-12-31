@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// One in-process TLS bridge assignment passed over a `std.sync.Channel` to a
+/// `PoolTasks` worker, avoiding per-connection `posix_spawnp` child processes.
+pub struct TlsBridgeJob {
+    pub child_fd: i32
+    pub ctrl_fd: i32
+    pub addr: std.sys.SocketAddr
+    pub sni: str
+    pub ca: str
+    pub alpn: Vec<str>
+}
+
+/// Allocate Unix socketpairs and enqueue an in-process TLS bridge job onto `sink`.
+/// Returns `(parent_io_fd, parent_ctrl_fd)` on success, closing all fds on failure.
+pub fn tls_worker_submit(sink: std.sync.Sink<TlsBridgeJob>, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> Option<(i32, i32)> needs { std.sys.Net, std.os.Libc } {
+    let pair_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
+    let .Some((parent_fd, child_fd)) = pair_opt else { return .None }
+    let ctrl_opt: Option<(std.os.Fd, std.os.Fd)> = try { .Some(std.os.unix_pair()?) } catch { std.os.Errno { .. } => .None }
+    let .Some((ctrl_parent_fd, ctrl_child_fd)) = ctrl_opt else {
+        std.os.close_quiet(move parent_fd)
+        std.os.close_quiet(move child_fd)
+        return .None
+    }
+    let parent_raw = std.os.into_raw(move parent_fd)
+    let child_raw = std.os.into_raw(move child_fd)
+    let ctrl_parent_raw = std.os.into_raw(move ctrl_parent_fd)
+    let ctrl_child_raw = std.os.into_raw(move ctrl_child_fd)
+    let job = TlsBridgeJob {
+        child_fd: child_raw,
+        ctrl_fd: ctrl_child_raw,
+        addr: addr,
+        sni: sni.clone(),
+        ca: ca.clone(),
+        alpn: alpn.clone(),
+    }
+    match sink.try_send(move job) {
+        .Ok(()) => .Some((parent_raw, ctrl_parent_raw)),
+        .Err(_) => {
+            close_raw(parent_raw)
+            close_raw(child_raw)
+            close_raw(ctrl_parent_raw)
+            close_raw(ctrl_child_raw)
+            .None
+        },
+    }
+}
+
+/// Worker loop executed inside a `PoolTasks` task: pulls `TlsBridgeJob`s from `ch`
+/// and runs each linear `tls.io.Stream` relay in-process until `ch` is closed.
+pub fn run_tls_worker_loop(ch: std.sync.Channel<TlsBridgeJob>) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    loop {
+        let got: Option<TlsBridgeJob> = try { .Some(ch.recv()?) } catch { _ => .None }
+        let .Some(job) = got else { break }
+        let _ = run_tls_bridge_inproc(job.child_fd, job.ctrl_fd, job.addr, job.sni, job.ca, job.alpn)
+    }
+}
+
+test "in-process PoolTasks TLS channel submit and clean structured shutdown" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:1")?
+        let ch: std.sync.Channel<TlsBridgeJob> = std.sync.Channel.new(4)
+        let sink = ch.sink()
+        let handled = std.sync.Atomic.new(0u64)
+        scope {
+            let worker = fork {
+                loop {
+                    let got: Option<TlsBridgeJob> = try { .Some(ch.recv()?) } catch { _ => .None }
+                    let .Some(job) = got else { break }
+                    close_raw(job.child_fd)
+                    close_raw(job.ctrl_fd)
+                    let _ = handled.fetch_add(1u64, .SeqCst)
+                }
+            }
+            let .Some((pfd, cfd)) = tls_worker_submit(sink, addr, "example.com", "", ["h2"]) else {
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+                std.tasks.Task.join_ok(move worker)
+                std.sync.Channel.release(move ch)
+                assert false
+                return
+            }
+            close_raw(pfd)
+            close_raw(cfd)
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move ch)
+        assert handled.load(.SeqCst) == 1u64
+    }
+}

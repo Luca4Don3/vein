@@ -111,6 +111,12 @@ pub fn run_tls_bridge(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
     bridge_run(fd_u64.to_i32(), ctrl_u64.to_i32(), addr, sni, ca, alpn)
 }
 
+/// Run a single TLS bridge relay in-process (used by both `--tls-bridge` and
+/// the in-process `PoolTasks` TLS worker pool).
+pub fn run_tls_bridge_inproc(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    bridge_run(parent_raw, ctrl_raw, addr, sni, ca, alpn)
+}
+
 priv fn bridge_run(parent_raw: i32, ctrl_raw: i32, addr: std.sys.SocketAddr, sni: str, ca: str, alpn: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     if !set_nonblocking_raw(parent_raw) {
         bridge_log("cannot make parent socket nonblocking")
