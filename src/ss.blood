@@ -757,23 +757,35 @@ pub fn hchacha20(key: [u8], nonce16: [u8]) -> Option<[u8; 32]> {
     .Some(out)
 }
 
+priv fn slice_to_32(src: [u8]) -> [u8; 32] {
+    let arr = [0u8; 32]
+    for i in 0..32 { arr[i] = src[i] }
+    arr
+}
+
 priv fn xchacha20_poly1305_seal(key: [u8], nonce24: [u8], plain: [u8], mut out: std.bytes.Bytes) -> bool {
     if key.len() != 32 || nonce24.len() != 24 {
         return false
     }
-    let .Some(subkey) = hchacha20(key, nonce24[0..16]) else { return false }
+    let .Some(raw_sub) = hchacha20(key, nonce24[0..16]) else { return false }
+    let subkey = std.crypto.Secret.new(move raw_sub)
     let nonce12 = [0u8; 12]
     for i in 0..8 {
         nonce12[4 + i] = nonce24[16 + i]
     }
     let aad: [u8; 0] = []
-    let ok = try {
-        std.crypto.chacha20_poly1305_seal(subkey, nonce12, aad, plain, mut out)?
-        true
-    } catch {
-        std.crypto.AeadSealError.InputTooLong => false,
-    }
-    std.mem.volatile_zero(mut subkey)
+    let ok = std.crypto.Secret.with_bytes(subkey, |kb: [u8]| -> bool {
+        let k32 = slice_to_32(kb)
+        let res = try {
+            std.crypto.chacha20_poly1305_seal(k32, nonce12, aad, plain, mut out)?
+            true
+        } catch {
+            std.crypto.AeadSealError.InputTooLong => false,
+        }
+        std.mem.volatile_zero(mut k32)
+        res
+    })
+    std.crypto.Secret.wipe(move subkey)
     ok
 }
 
@@ -781,20 +793,34 @@ priv fn xchacha20_poly1305_open(key: [u8], nonce24: [u8], sealed: [u8], mut out:
     if key.len() != 32 || nonce24.len() != 24 {
         return false
     }
-    let .Some(subkey) = hchacha20(key, nonce24[0..16]) else { return false }
+    let .Some(raw_sub) = hchacha20(key, nonce24[0..16]) else { return false }
+    let subkey = std.crypto.Secret.new(move raw_sub)
     let nonce12 = [0u8; 12]
     for i in 0..8 {
         nonce12[4 + i] = nonce24[16 + i]
     }
     let aad: [u8; 0] = []
-    let ok = try {
-        std.crypto.chacha20_poly1305_open(subkey, nonce12, aad, sealed, mut out)?
-        true
-    } catch {
-        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
-    }
-    std.mem.volatile_zero(mut subkey)
+    let ok = std.crypto.Secret.with_bytes(subkey, |kb: [u8]| -> bool {
+        let k32 = slice_to_32(kb)
+        let res = try {
+            std.crypto.chacha20_poly1305_open(k32, nonce12, aad, sealed, mut out)?
+            true
+        } catch {
+            std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
+        }
+        std.mem.volatile_zero(mut k32)
+        res
+    })
+    std.crypto.Secret.wipe(move subkey)
     ok
+}
+
+/// Decode a base64-encoded 32-byte SS2022 PSK into a linear `std.crypto.Secret<[u8; 32]>`.
+priv fn ss2022_decode_secret32(b64: str) -> Option<std.crypto.Secret<[u8; 32]>> {
+    let .Some(psk_vec) = ss2022_decode_psk(b64, 32) else { return .None }
+    let arr = slice_to_32(psk_vec)
+    std.mem.volatile_zero(mut psk_vec)
+    .Some(std.crypto.Secret.new(move arr))
 }
 
 /// Encrypt one Shadowsocks 2022 (`2022-blake3-chacha20-poly1305`) UDP client request packet:
@@ -803,25 +829,32 @@ pub fn ss2022_udp_encrypt(psk_b64: str, nonce24: [u8], session_id: u64, packet_i
     if nonce24.len() != 24 || padding.len() > 900 {
         return false
     }
-    let .Some(psk) = ss2022_decode_psk(psk_b64, 32) else { return false }
-    let addr = ss_encode_addr(host, port)
-    let body = std.bytes.Bytes.with_capacity(27 + padding.len() + addr.len() + payload.len())
-    body.push_u64_be(session_id)
-    body.push_u64_be(packet_id)
-    body.push_byte(0u8)
-    body.push_u64_be(now_unix)
-    body.push_u16_be(padding.len().to_u16())
-    if padding.len() > 0 {
-        body.push_bytes(padding)
+    let psk_opt = ss2022_decode_secret32(psk_b64)
+    match psk_opt {
+        .None => false,
+        .Some(psk) => {
+            let addr = ss_encode_addr(host, port)
+            let body = std.bytes.Bytes.with_capacity(27 + padding.len() + addr.len() + payload.len())
+            body.push_u64_be(session_id)
+            body.push_u64_be(packet_id)
+            body.push_byte(0u8)
+            body.push_u64_be(now_unix)
+            body.push_u16_be(padding.len().to_u16())
+            if padding.len() > 0 {
+                body.push_bytes(padding)
+            }
+            body.push_bytes(addr)
+            if payload.len() > 0 {
+                body.push_bytes(payload)
+            }
+            out.push_bytes(nonce24)
+            let ok = std.crypto.Secret.with_bytes(psk, |kb: [u8]| -> bool {
+                xchacha20_poly1305_seal(kb, nonce24, body.view_of(), mut out)
+            })
+            std.crypto.Secret.wipe(move psk)
+            ok
+        },
     }
-    body.push_bytes(addr)
-    if payload.len() > 0 {
-        body.push_bytes(payload)
-    }
-    out.push_bytes(nonce24)
-    let ok = xchacha20_poly1305_seal(psk, nonce24, body.view_of(), mut out)
-    std.mem.volatile_zero(mut psk)
-    ok
 }
 
 /// Decrypt one Shadowsocks 2022 (`2022-blake3-chacha20-poly1305`) UDP server response packet.
@@ -830,10 +863,18 @@ pub fn ss2022_udp_decrypt(psk_b64: str, expected_client_sid: u64, now_unix: u64,
     if packet.len() < 24 + SS_TAG_LEN + 35 + 4 {
         return .None
     }
-    let .Some(psk) = ss2022_decode_psk(psk_b64, 32) else { return .None }
+    let psk_opt = ss2022_decode_secret32(psk_b64)
     let body = std.bytes.Bytes.with_capacity(packet.len() - 24)
-    let ok = xchacha20_poly1305_open(psk, packet[0..24], packet[24..], mut body)
-    std.mem.volatile_zero(mut psk)
+    let ok = match psk_opt {
+        .None => false,
+        .Some(psk) => {
+            let res = std.crypto.Secret.with_bytes(psk, |kb: [u8]| -> bool {
+                xchacha20_poly1305_open(kb, packet[0..24], packet[24..], mut body)
+            })
+            std.crypto.Secret.wipe(move psk)
+            res
+        },
+    }
     if !ok {
         return .None
     }

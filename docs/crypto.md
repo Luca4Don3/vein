@@ -62,7 +62,10 @@ so the group set can change without changing the proxy protocol.
 ### 3. Keys, memory and timing
 
 - Long-lived master keys and subkeys are volatile-zeroed with
-  `std.mem.volatile_zero` when a stream closes (`SsStream.wipe`).
+  `std.mem.volatile_zero` when a stream closes (`SsStream.wipe`), and SS2022
+  UDP PSKs / XChaCha20 subkeys are held in Blood's linear
+  `std.crypto.Secret<[u8; 32]>` so the compiler enforces `Secret.wipe` on every
+  exit path and redacts `Show` output.
 - Secret comparisons use constant-time equality (`ct_eq`).
 - Do not log passwords, PSKs, UUIDs used as secrets, or raw headers containing
   credentials.
