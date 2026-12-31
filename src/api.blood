@@ -671,7 +671,7 @@ pub fn ws_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
     }
 }
 
-priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc } {
     let new_cfg = try { load_config(path)? } catch {
         ConfigError { msg } => return .Err(msg),
         std.sys.IoError { path: err_path, kind } => return .Err("cannot read $err_path ($kind)"),
@@ -682,11 +682,8 @@ priv fn reload_config(mut srv: Server, path: str) -> Result<(), str> needs { std
         std.sys.IoError { path: err_path, kind } => return .Err("external table $err_path ($kind)"),
         std.Malformed { at } => return .Err("bad CIDR at $at"),
     }
-    let geo = tables.0
-    let geosites = tables.1
-    let providers = tables.2
-    let raw_geo = geo.clone()
-    let new_rules = try { build_rules_with_providers(new_cfg.rules, move geo, move geosites, move providers, "direct")? } catch {
+    let raw_geo = tables.geo.clone()
+    let new_rules = try { build_rules_full(new_cfg.rules, move tables.geo, move tables.mmdbs, move tables.geosites, move tables.providers, "direct")? } catch {
         ConfigError { msg } => return .Err(msg),
     }
     let new_outs = build_outbounds(new_cfg.outbounds)
