@@ -10,6 +10,7 @@ pub struct InboundCfg {
     pub port: u16 = 0
     pub username: str = ""
     pub pass: str = ""
+    pub reuse_port: bool = false
 }
 
 /// One upstream proxy or direct/reject action.

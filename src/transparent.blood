@@ -70,8 +70,9 @@ pub fn original_dst(fd: i32, kind: InKind) -> Option<std.sys.SocketAddr> needs {
     }
 }
 
-/// Create a Linux TPROXY listener (IPv4 or IPv6): IP_TRANSPARENT / IPV6_TRANSPARENT must be set before bind.
-pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+/// Create a TCP listener with optional Linux TPROXY (`IP_TRANSPARENT` / `IPV6_TRANSPARENT`)
+/// and/or `SO_REUSEPORT` (option 15 at `SOL_SOCKET=1`) set before `bind`.
+pub fn open_tcp_listener(addr: std.sys.SocketAddr, tproxy: bool, reuse_port: bool) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let is_v6 = addr.is_v6()
     let fd = if is_v6 {
         std.sys.Net.socket(.V6, .Stream)?
@@ -84,7 +85,12 @@ pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, s
     let transp_opt: i32 = if is_v6 { 75 } else { 19 }
     let configured = try {
         std.os.Libc.setsockopt(raw, 1, 2, std.os.SockOpt { value: 1 }, 4)?
-        std.os.Libc.setsockopt(raw, transp_level, transp_opt, std.os.SockOpt { value: 1 }, 4)?
+        if reuse_port {
+            std.os.Libc.setsockopt(raw, 1, 15, std.os.SockOpt { value: 1 }, 4)?
+        }
+        if tproxy {
+            std.os.Libc.setsockopt(raw, transp_level, transp_opt, std.os.SockOpt { value: 1 }, 4)?
+        }
         true
     } catch { std.os.Errno { code: _ } => false }
     if !configured { ok = false }
@@ -99,9 +105,14 @@ pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, s
     }
     if !ok {
         close_raw(raw)
-        fail std.sys.io(std.sys.IoKind.Invalid, "tproxy")
+        fail std.sys.io(std.sys.IoKind.Invalid, if tproxy { "tproxy" } else { "reuse_port" })
     }
     std.os.from_raw(raw)
+}
+
+/// Create a Linux TPROXY listener (IPv4 or IPv6): IP_TRANSPARENT / IPV6_TRANSPARENT must be set before bind.
+pub fn open_tproxy(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    open_tcp_listener(addr, true, false)?
 }
 
 test "original destination decode" {
@@ -140,4 +151,22 @@ pub fn peer_addr(fd: i32) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
     if !ok { return .None }
     let decoded = try { .Some(std.os.sockaddr_decode(sa, len.len)?) } catch { std.os.Errno { code: _ } => .None }
     decoded
+}
+
+test "open_tcp_listener with SO_REUSEPORT binds the same port twice" {
+    provide { std.sys.Host, std.os.Libc } {
+        let addr0 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+        let fd1 = open_tcp_listener(addr0, false, true)?
+        let raw1 = std.os.into_raw(move fd1)
+        let .Some(bound1) = getsockname_addr(raw1) else {
+            close_raw(raw1)
+            assert false
+            return
+        }
+        assert bound1.port() > 0
+        let fd2 = open_tcp_listener(bound1, false, true)?
+        let raw2 = std.os.into_raw(move fd2)
+        close_raw(raw2)
+        close_raw(raw1)
+    }
 }
