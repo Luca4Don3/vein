@@ -517,7 +517,7 @@ priv fn providers_rules_json(srv: Server) -> str {
             out.push_str(",\"behavior\":")
             json_escape(mut out, p.behavior)
             let count = if p.behavior == "domain" {
-                p.domains.len()
+                p.domain_trie.count + p.domains.len()
             } else if p.behavior == "ipcidr" {
                 p.ip_set.v4.len() + p.ip_set.v6.len()
             } else {

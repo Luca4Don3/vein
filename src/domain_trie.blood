@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// One node in the flat reverse-label `DomainTrie`.
+pub struct TrieNode {
+    pub exact: bool
+    pub suffix: bool
+    pub subdomain: bool
+    pub children: Map<Vec<u8>, u64>
+}
+
+priv fn TrieNode.empty() -> TrieNode {
+    TrieNode { exact: false, suffix: false, subdomain: false, children: Map.new() }
+}
+
+/// Cache-friendly flat `Vec`-backed reverse-label domain trie.
+/// Supports exact (`example.com`), suffix (`+.example.com`), and subdomain
+/// (`.example.com`) rules in O(label count) time with zero heap allocations on lookup.
+pub struct DomainTrie {
+    pub nodes: Vec<TrieNode>
+    pub count: u64
+}
+
+pub fn DomainTrie.new() -> DomainTrie {
+    DomainTrie { nodes: [TrieNode.empty()], count: 0 }
+}
+
+priv fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s[i])
+    }
+    out
+}
+
+/// Insert a lowercased non-wildcard pattern (`example.com`, `+.example.com`, or `.example.com`).
+/// Returns `false` if the pattern contains `*` or `?` (caller should keep it in wildcard list).
+pub fn DomainTrie.insert(mut t: DomainTrie, raw: str) -> bool {
+    let s = ascii_lower(raw.trim())
+    if s.len() == 0 || s.contains("*") || s.contains("?") {
+        return false
+    }
+    let mode: u8 = if s.starts_with("+.") {
+        1u8
+    } else if s.starts_with(".") {
+        2u8
+    } else {
+        0u8
+    }
+    let body = if mode == 1u8 {
+        s[2..].clone()
+    } else if mode == 2u8 {
+        s[1..].clone()
+    } else {
+        s.clone()
+    }
+    if body.len() == 0 {
+        return false
+    }
+    let b = std.bytes.of_str(body)
+    let cur: u64 = 0
+    let end = b.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && b[start - 1] != '.' {
+            start -= 1
+        }
+        let label = b[start..end]
+        if label.len() > 0 {
+            let next_id = if t.nodes[cur].children.index_of_slice_opt(label) is .Some(slot) {
+                t.nodes[cur].children.values_view()[slot]
+            } else {
+                let id = t.nodes.len()
+                t.nodes.push(TrieNode.empty())
+                t.nodes[cur].children.insert(slice_to_vec(label), id)
+                id
+            }
+            cur = next_id
+        }
+        if start == 0 {
+            break
+        }
+        end = start - 1
+    }
+    if mode == 0u8 {
+        t.nodes[cur].exact = true
+    } else if mode == 1u8 {
+        t.nodes[cur].suffix = true
+    } else {
+        t.nodes[cur].subdomain = true
+    }
+    t.count += 1
+    true
+}
+
+/// Zero-allocation O(label count) lookup for a lowercased hostname.
+pub fn DomainTrie.hits(t: DomainTrie, host: str) -> bool {
+    if t.count == 0 || host.len() == 0 {
+        return false
+    }
+    let b: [u8] = host
+    let cur: u64 = 0
+    let end = b.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && b[start - 1] != '.' {
+            start -= 1
+        }
+        let label = b[start..end]
+        if label.len() == 0 {
+            return false
+        }
+        let .Some(slot) = t.nodes[cur].children.index_of_slice_opt(label) else {
+            return false
+        }
+        cur = t.nodes[cur].children.values_view()[slot]
+        if start == 0 {
+            return t.nodes[cur].exact || t.nodes[cur].suffix
+        }
+        if t.nodes[cur].suffix || t.nodes[cur].subdomain {
+            return true
+        }
+        end = start - 1
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_trie_hits(t: DomainTrie, host: str) -> bool {
+    t.hits(host)
+}
+
+test "DomainTrie exact, suffix, subdomain matching and zero-alloc @budget guard" {
+    let t = DomainTrie.new()
+    assert t.insert("exact.test")
+    assert t.insert("+.example.com")
+    assert t.insert(".subonly.org")
+    assert !t.insert("*.wild.net")
+    assert t.count == 3
+
+    assert budget_trie_hits(t, "exact.test")
+    assert !budget_trie_hits(t, "a.exact.test")
+    assert budget_trie_hits(t, "example.com")
+    assert budget_trie_hits(t, "a.b.example.com")
+    assert !budget_trie_hits(t, "notexample.com")
+    assert !budget_trie_hits(t, "subonly.org")
+    assert budget_trie_hits(t, "x.subonly.org")
+    assert budget_trie_hits(t, "x.y.subonly.org")
+}
