@@ -91,3 +91,31 @@ pub fn shutdown_write_raw(fd: i32) needs { std.sys.Net } {
     let _ok = try { std.sys.Net.shutdown_write(f)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
     let _ = std.os.into_raw(move f)
 }
+
+/// Enable `TCP_NODELAY` (eliminates 40ms Nagle/delayed-ACK stalls on interactive
+/// tunnels) and `SO_KEEPALIVE` on a TCP socket descriptor. Best-effort.
+pub fn tune_tcp_raw(fd: i32) -> bool needs { std.os.Libc } {
+    if fd < 0 {
+        return false
+    }
+    let nodelay = try {
+        std.os.Libc.setsockopt(fd, 6, 1, std.os.SockOpt { value: 1 }, 4)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    let _ka = try {
+        std.os.Libc.setsockopt(fd, 1, 9, std.os.SockOpt { value: 1 }, 4)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    nodelay
+}
+
+test "tune_tcp_raw sets TCP_NODELAY and SO_KEEPALIVE on a TCP socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let fd = std.sys.Net.socket(.V4, .Stream)?
+        let raw = std.os.into_raw(move fd)
+        let ok = tune_tcp_raw(raw)
+        close_raw(raw)
+        assert ok
+        assert !tune_tcp_raw(-1)
+    }
+}

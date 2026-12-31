@@ -512,6 +512,7 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, idx: u64) needs { 
             close_raw(raw)
             continue
         }
+        let _ = tune_tcp_raw(raw)
         let id = srv.next_id
         srv.next_id += 1
         let sess = Session.new(id, raw, kind, user, pass)
