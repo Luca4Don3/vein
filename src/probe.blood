@@ -190,7 +190,7 @@ priv fn probe_begin_proto(mut p: ActiveProbe, now_unix: u64) -> bool needs { std
             probe_send_bytes(mut p, framed.view_of())
         },
         .Trojan => {
-            let framed = trojan_request(p.ob.pass.clone(), p.target_host.clone(), p.target_port, get_req)
+            let framed = trojan_request(p.ob.pass, p.target_host, p.target_port, get_req)
             p.phase = .HttpRead
             probe_send_bytes(mut p, framed.view_of())
         },
@@ -241,7 +241,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
     let use_bridge = (ob.kind is .Trojan || (ob.kind is .Vless && ob.tls)) && is_http
     if use_bridge {
         let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
-        let bridge_opt = spawn_tls_bridge_alpn(addr, sni, ob.ca.clone(), ob.alpn.clone())
+        let bridge_opt = spawn_tls_bridge_alpn(addr, sni, ob.ca, ob.alpn)
         let .Some(bridge_fds) = bridge_opt else {
             srv.pm.record_failure(ob.name, now)
             finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"bridge spawn failed\"}")
@@ -723,10 +723,10 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
         srv.pm.groups.insert(gname.clone(), g)
         if due {
             for member in members {
-                let resolved = srv.pm.resolve(member, url.clone(), srv.outbounds)
+                let resolved = srv.pm.resolve(member, url, srv.outbounds)
                 let ob = resolved.0
                 if !(ob.kind is .Reject) {
-                    let _ = start_probe(mut srv, mut poll, ob, url.clone(), srv.cfg.timeouts.connect_ms, 0)
+                    let _ = start_probe(mut srv, mut poll, ob, url, srv.cfg.timeouts.connect_ms, 0)
                 }
             }
         }

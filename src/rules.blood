@@ -668,7 +668,7 @@ priv fn parse_rule_expr(text: str, geo: Map<str, Vec<Cidr>>, has_mmdb: bool, geo
     let value = inner[(comma + 1)..].trim().clone()
     let norm = ascii_lower(kind.trim().replace("-", "_"))
     if norm == "and" || norm == "or" || norm == "not" {
-        let children = parse_logical_children(value.clone(), geo, has_mmdb, geosites, providers, depth + 1)?
+        let children = parse_logical_children(value, geo, has_mmdb, geosites, providers, depth + 1)?
         Rule {
             kind: logical_kind(norm),
             value: value,
@@ -777,7 +777,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, has_mmdb: bo
         }
     } else if norm == "and" || norm == "or" || norm == "not" {
         r.kind = logical_kind(norm)
-        r.children = parse_logical_children(value.clone(), geo, has_mmdb, geosites, providers, depth)?
+        r.children = parse_logical_children(value, geo, has_mmdb, geosites, providers, depth)?
     } else if norm == "match" {
         r.kind = .CatchAll
     } else {
