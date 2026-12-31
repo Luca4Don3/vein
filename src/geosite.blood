@@ -15,6 +15,7 @@ pub struct GeoSiteRegex {
 
 /// One parsed GEOSITE category. Domain strings and attribute keys are lower-cased at load time.
 pub struct GeoSiteTable {
+    pub trie: DomainTrie
     pub plain: Vec<GeoSiteEntry>
     pub suffix: Vec<GeoSiteEntry>
     pub full: Vec<GeoSiteEntry>
@@ -22,7 +23,7 @@ pub struct GeoSiteTable {
 }
 
 pub fn GeoSiteTable.empty() -> GeoSiteTable {
-    GeoSiteTable { plain: [], suffix: [], full: [], regex: [] }
+    GeoSiteTable { trie: DomainTrie.new(), plain: [], suffix: [], full: [], regex: [] }
 }
 
 /// Parse a GEOSITE selector such as `google`, `google@cn`, or `google@cn@!ads`
@@ -74,8 +75,10 @@ priv fn geosite_add(mut t: GeoSiteTable, kind: u64, value: str, move attrs: Vec<
     if kind == 0 {
         t.plain.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 2 {
+        let _ = t.trie.insert("+.${low}")
         t.suffix.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 3 {
+        let _ = t.trie.insert(low)
         t.full.push(GeoSiteEntry { value: low, attrs: attrs })
     } else if kind == 1 {
         let compiled: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(value, regex.CompileOptions {})?) } catch { _ => .None }
@@ -85,11 +88,40 @@ priv fn geosite_add(mut t: GeoSiteTable, kind: u64, value: str, move attrs: Vec<
     }
 }
 
+/// Zero-allocation lookup for an already-lowercased host with no attribute filters.
+pub fn GeoSiteTable.hits_lower(t: GeoSiteTable, h: str) -> bool {
+    if h.len() == 0 {
+        return false
+    }
+    if t.trie.count > 0 {
+        if t.trie.hits(h) {
+            return true
+        }
+    } else {
+        for f in t.full {
+            if h == f.value { return true }
+        }
+        for s in t.suffix {
+            if suffix_match(h, s.value) { return true }
+        }
+    }
+    for p in t.plain {
+        if p.value.len() > 0 && h.contains(p.value) { return true }
+    }
+    for m in t.regex {
+        if regex.is_match(m.matcher, h) { return true }
+    }
+    false
+}
+
 pub fn GeoSiteTable.hits_filtered(t: GeoSiteTable, host: str, filters: Vec<str>) -> bool {
     if host.len() == 0 {
         return false
     }
     let h = ascii_lower(host)
+    if filters.len() == 0 {
+        return t.hits_lower(h)
+    }
     for f in t.full {
         if h == f.value && attrs_match(f.attrs, filters) {
             return true
@@ -115,6 +147,22 @@ pub fn GeoSiteTable.hits_filtered(t: GeoSiteTable, host: str, filters: Vec<str>)
 
 pub fn GeoSiteTable.hits(t: GeoSiteTable, host: str) -> bool {
     t.hits_filtered(host, [])
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_geosite_hits_lower(t: GeoSiteTable, host: str) -> bool {
+    t.hits_lower(host)
+}
+
+test "GeoSiteTable trie lookup passes zero-alloc @budget guard" {
+    let t = GeoSiteTable.empty()
+    geosite_add(mut t, 2, "google.com", move [])
+    geosite_add(mut t, 3, "exact.test", move [])
+    assert t.trie.count == 2
+    assert budget_geosite_hits_lower(t, "mail.google.com")
+    assert budget_geosite_hits_lower(t, "exact.test")
+    assert !budget_geosite_hits_lower(t, "sub.exact.test")
+    assert !budget_geosite_hits_lower(t, "other.org")
 }
 
 priv fn pb_varint(data: [u8], start: u64) -> Option<(u64, u64)> {

@@ -919,6 +919,7 @@ test "cidr parsing and membership" {
 
 test "geosite rules match plain, suffix, full and @attr domains" {
     let table = GeoSiteTable {
+        trie: DomainTrie.new(),
         plain: [GeoSiteEntry { value: "kw", attrs: ["cn"] }],
         suffix: [GeoSiteEntry { value: "example.com", attrs: ["cn"] }, GeoSiteEntry { value: "global.org", attrs: [] }],
         full: [GeoSiteEntry { value: "full.test", attrs: [] }],
