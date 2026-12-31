@@ -82,8 +82,70 @@ pub fn bench_hchacha20(mut b: std.perf.Bencher) -> u64 {
     let nonce = [0x11u8; 16]
     let acc: u64 = 0
     while b.step() {
+        nonce[0] = (acc & 255).to_u8().black_box()
         if hchacha20(key, nonce) is .Some(sub) {
-            acc = acc.wrapping_add(sub[0].to_u64())
+            acc = acc.wrapping_add(sub[0].to_u64()).black_box()
+        }
+    }
+    acc
+}
+
+pub fn bench_header_end_simd(mut b: std.perf.Bencher) -> u64 {
+    let req = std.bytes.of_str("CONNECT api.eu-west-1.example.com:443 HTTP/1.1\r\nHost: api.eu-west-1.example.com:443\r\nUser-Agent: curl/8.9.1\r\nProxy-Connection: Keep-Alive\r\nAccept: */*\r\nX-Trace-Id: 0123456789abcdef0123456789abcdef\r\n\r\n")
+    let acc: u64 = 0
+    while b.step() {
+        if header_end(req) is .Some(end) {
+            acc = acc.wrapping_add(end).black_box()
+        }
+    }
+    acc
+}
+
+pub fn bench_ascii_lower_simd(mut b: std.perf.Bencher) -> u64 {
+    let host = "API.V2.SUBDOMAIN.EXAMPLE.COM/Path/To/Resource?Key=VALUE&Mode=STRICT"
+    let acc: u64 = 0
+    while b.step() {
+        let low = ascii_lower(host)
+        acc = acc.wrapping_add(low.len()).black_box()
+    }
+    acc
+}
+
+pub fn bench_mmdb_lookup(mut b: std.perf.Bencher) -> u64 {
+    let data = std.bytes.Bytes.new()
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 7)
+    data.push_str("country")
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 8)
+    data.push_str("iso_code")
+    data.push_byte((2 << 5) | 2)
+    data.push_str("CN")
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes([0, 0, 17, 0, 0, 17])
+    for _ in 0..16 { buf.push_byte(0u8) }
+    buf.push_bytes(data.view_of())
+    buf.push_bytes([0xab, 0xcd, 0xef])
+    buf.push_str("MaxMind.com")
+    buf.push_byte((7 << 5) | 3)
+    buf.push_byte((2 << 5) | 10)
+    buf.push_str("node_count")
+    buf.push_byte((6 << 5) | 1)
+    buf.push_byte(1u8)
+    buf.push_byte((2 << 5) | 11)
+    buf.push_str("record_size")
+    buf.push_byte((5 << 5) | 1)
+    buf.push_byte(24u8)
+    buf.push_byte((2 << 5) | 10)
+    buf.push_str("ip_version")
+    buf.push_byte((5 << 5) | 1)
+    buf.push_byte(4u8)
+    let .Some(db) = parse_mmdb(move buf.into_vec()) else { return 0 }
+    let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([1, 2, 3, 4]))
+    let acc: u64 = 0
+    while b.step() {
+        if db.lookup_country(ip) is .Some(cc) {
+            acc = acc.wrapping_add(cc.len()).black_box()
         }
     }
     acc
