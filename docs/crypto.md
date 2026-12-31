@@ -66,8 +66,10 @@ so the group set can change without changing the proxy protocol.
 - Secret comparisons use constant-time equality (`ct_eq`).
 - Do not log passwords, PSKs, UUIDs used as secrets, or raw headers containing
   credentials.
+- Core dumps are disabled on startup via `prctl(PR_SET_DUMPABLE, 0)` for both
+  the main engine and `--tls-bridge` children (`src/hardening.blood`).
 - Configuration strings are not yet fully wiped; this is a known gap. Keep
-  config files mode 0600 and avoid core dumps.
+  config files mode 0600.
 
 ### 4. Replay and timestamps
 
@@ -102,7 +104,8 @@ compatibility and performance costs and should be measured before enabling.
   support HTTP/1.1 POST only and use the same Blood TLS trust configuration.
 - No hybrid post-quantum group, no TLS pinning/REALITY, no mux.
 - No SS server, so no server-side replay cache.
-- Config secret zeroization and core-dump protection are incomplete.
+- Config secret zeroization is incomplete (core dumps are disabled via
+  `prctl(PR_SET_DUMPABLE, 0)` on Linux).
 - Blood TLS is unaudited; certificate validation depends on system roots or an
   explicit CA file.
 
