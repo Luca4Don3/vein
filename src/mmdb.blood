@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Parsed MaxMind DB v2 database handle (e.g. `Country.mmdb`).
+pub struct Mmdb {
+    pub data: Vec<u8>
+    pub node_count: u64
+    pub record_size: u64
+    pub node_bytes: u64
+    pub ip_version: u64
+    pub data_start: u64
+    pub ipv4_start: u64
+}
+
+priv fn find_mmdb_meta(buf: [u8]) -> Option<u64> {
+    // Metadata marker: \xab\xcd\xefMaxMind.com (14 bytes)
+    let marker: [u8; 14] = [0xab, 0xcd, 0xef, 'M', 'a', 'x', 'M', 'i', 'n', 'd', '.', 'c', 'o', 'm']
+    if buf.len() < 14 {
+        return .None
+    }
+    let min_pos = if buf.len() > 131072 { buf.len() - 131072 } else { 0 }
+    let pos = buf.len() - 14
+    loop {
+        let hit = true
+        for i in 0..14 {
+            if buf[pos + i] != marker[i] {
+                hit = false
+                break
+            }
+        }
+        if hit {
+            return .Some(pos + 14)
+        }
+        if pos <= min_pos {
+            return .None
+        }
+        pos -= 1
+    }
+}
+
+priv fn mmdb_read_uint(buf: [u8], at: u64, len: u64) -> Option<u64> {
+    if len > 8 || at + len > buf.len() {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..len {
+        v = (v << 8) | buf[at + i].to_u64()
+    }
+    .Some(v)
+}
+
+priv fn mmdb_decode_header(buf: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    if at >= buf.len() {
+        return .None
+    }
+    let ctrl = buf[at].to_u64()
+    let typ = ctrl >> 5
+    let pos = at + 1
+    if typ == 1 {
+        // Pointer: return (1, pointer_target, next_pos)
+        let psize = (ctrl >> 3) & 3
+        let val = ctrl & 7
+        if psize == 0 {
+            if pos + 1 > buf.len() { return .None }
+            let off = (val << 8) | buf[pos].to_u64()
+            return .Some((1, off, pos + 1))
+        } else if psize == 1 {
+            if pos + 2 > buf.len() { return .None }
+            let off = ((val << 16) | (buf[pos].to_u64() << 8) | buf[pos + 1].to_u64()) + 2048
+            return .Some((1, off, pos + 2))
+        } else if psize == 2 {
+            if pos + 3 > buf.len() { return .None }
+            let off = ((val << 24) | (buf[pos].to_u64() << 16) | (buf[pos + 1].to_u64() << 8) | buf[pos + 2].to_u64()) + 526336
+            return .Some((1, off, pos + 3))
+        } else {
+            if pos + 4 > buf.len() { return .None }
+            let off = (buf[pos].to_u64() << 24) | (buf[pos + 1].to_u64() << 16) | (buf[pos + 2].to_u64() << 8) | buf[pos + 3].to_u64()
+            return .Some((1, off, pos + 4))
+        }
+    }
+    let actual_type = if typ == 0 {
+        if pos >= buf.len() { return .None }
+        let ext = 7 + buf[pos].to_u64()
+        pos += 1
+        ext
+    } else {
+        typ
+    }
+    let size_raw = ctrl & 31
+    if actual_type == 14 {
+        // Boolean: size_raw is 0 or 1, zero payload bytes
+        return .Some((actual_type, size_raw, pos))
+    }
+    let size: u64 = if size_raw < 29 {
+        size_raw
+    } else if size_raw == 29 {
+        if pos + 1 > buf.len() { return .None }
+        let s = 29 + buf[pos].to_u64()
+        pos += 1
+        s
+    } else if size_raw == 30 {
+        if pos + 2 > buf.len() { return .None }
+        let s = 285 + ((buf[pos].to_u64() << 8) | buf[pos + 1].to_u64())
+        pos += 2
+        s
+    } else {
+        if pos + 3 > buf.len() { return .None }
+        let s = 65821 + ((buf[pos].to_u64() << 16) | (buf[pos + 1].to_u64() << 8) | buf[pos + 2].to_u64())
+        pos += 3
+        s
+    }
+    .Some((actual_type, size, pos))
+}
+
+priv fn mmdb_skip(buf: [u8], base: u64, at: u64, depth: u64) -> Option<u64> {
+    if depth > 16 {
+        return .None
+    }
+    let .Some((typ, size, pos)) = mmdb_decode_header(buf, at) else { return .None }
+    if typ == 1 || typ == 14 {
+        return .Some(pos)
+    }
+    if typ == 7 {
+        let cur = pos
+        for _ in 0..size {
+            let .Some(next_k) = mmdb_skip(buf, base, cur, depth + 1) else { return .None }
+            let .Some(next_v) = mmdb_skip(buf, base, next_k, depth + 1) else { return .None }
+            cur = next_v
+        }
+        return .Some(cur)
+    }
+    if typ == 11 {
+        let cur = pos
+        for _ in 0..size {
+            let .Some(next_e) = mmdb_skip(buf, base, cur, depth + 1) else { return .None }
+            cur = next_e
+        }
+        return .Some(cur)
+    }
+    if pos + size > buf.len() {
+        return .None
+    }
+    .Some(pos + size)
+}
+
+priv fn mmdb_read_str(buf: [u8], base: u64, at: u64, depth: u64) -> Option<(str, u64)> {
+    if depth > 8 {
+        return .None
+    }
+    let .Some((typ, size, pos)) = mmdb_decode_header(buf, at) else { return .None }
+    if typ == 1 {
+        let .Some((s, _)) = mmdb_read_str(buf, base, base + size, depth + 1) else { return .None }
+        return .Some((s, pos))
+    }
+    if typ != 2 || pos + size > buf.len() {
+        return .None
+    }
+    .Some((bytes_text(buf[pos..(pos + size)]), pos + size))
+}
+
+priv fn mmdb_read_u64(buf: [u8], base: u64, at: u64, depth: u64) -> Option<(u64, u64)> {
+    if depth > 8 {
+        return .None
+    }
+    let .Some((typ, size, pos)) = mmdb_decode_header(buf, at) else { return .None }
+    if typ == 1 {
+        let .Some((v, _)) = mmdb_read_u64(buf, base, base + size, depth + 1) else { return .None }
+        return .Some((v, pos))
+    }
+    if typ != 5 && typ != 6 && typ != 9 {
+        return .None
+    }
+    let .Some(v) = mmdb_read_uint(buf, pos, size) else { return .None }
+    .Some((v, pos + size))
+}
+
+/// Look up a key inside an MMDB map at `at` (following pointers) and return the value offset.
+priv fn mmdb_map_get(buf: [u8], base: u64, at: u64, want_key: str, depth: u64) -> Option<u64> {
+    if depth > 8 {
+        return .None
+    }
+    let .Some((typ, size, pos)) = mmdb_decode_header(buf, at) else { return .None }
+    if typ == 1 {
+        return mmdb_map_get(buf, base, base + size, want_key, depth + 1)
+    }
+    if typ != 7 {
+        return .None
+    }
+    let cur = pos
+    for _ in 0..size {
+        let .Some((k, val_at)) = mmdb_read_str(buf, base, cur, depth + 1) else { return .None }
+        if k == want_key {
+            return .Some(val_at)
+        }
+        let .Some(next) = mmdb_skip(buf, base, val_at, depth + 1) else { return .None }
+        cur = next
+    }
+    .None
+}
+
+priv fn mmdb_read_record(data: [u8], node: u64, node_bytes: u64, record_size: u64, right: bool) -> Option<u64> {
+    let off = node * node_bytes
+    if off + node_bytes > data.len() {
+        return .None
+    }
+    if record_size == 24 {
+        let p = if right { off + 3 } else { off }
+        .Some((data[p].to_u64() << 16) | (data[p + 1].to_u64() << 8) | data[p + 2].to_u64())
+    } else if record_size == 28 {
+        let mid = data[off + 3].to_u64()
+        if !right {
+            let hi = (mid >> 4) << 24
+            .Some(hi | (data[off].to_u64() << 16) | (data[off + 1].to_u64() << 8) | data[off + 2].to_u64())
+        } else {
+            let hi = (mid & 0x0f) << 24
+            .Some(hi | (data[off + 4].to_u64() << 16) | (data[off + 5].to_u64() << 8) | data[off + 6].to_u64())
+        }
+    } else if record_size == 32 {
+        let p = if right { off + 4 } else { off }
+        .Some((data[p].to_u64() << 24) | (data[p + 1].to_u64() << 16) | (data[p + 2].to_u64() << 8) | data[p + 3].to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Parse a MaxMind DB v2 binary buffer into an `Mmdb` handle.
+pub fn parse_mmdb(move raw: Vec<u8>) -> Option<Mmdb> {
+    let v = raw.view_of()
+    let .Some(meta_at) = find_mmdb_meta(v) else { return .None }
+    let .Some(nc_at) = mmdb_map_get(v, meta_at, meta_at, "node_count", 0) else { return .None }
+    let .Some((node_count, _)) = mmdb_read_u64(v, meta_at, nc_at, 0) else { return .None }
+    let .Some(rs_at) = mmdb_map_get(v, meta_at, meta_at, "record_size", 0) else { return .None }
+    let .Some((record_size, _)) = mmdb_read_u64(v, meta_at, rs_at, 0) else { return .None }
+    if record_size != 24 && record_size != 28 && record_size != 32 {
+        return .None
+    }
+    let ip_version: u64 = if mmdb_map_get(v, meta_at, meta_at, "ip_version", 0) is .Some(iv_at) {
+        if mmdb_read_u64(v, meta_at, iv_at, 0) is .Some((iv, _)) { iv } else { 6 }
+    } else {
+        6
+    }
+    let node_bytes = record_size / 4
+    let tree_size = node_count * node_bytes
+    if tree_size + 16 > v.len() {
+        return .None
+    }
+    let data_start = tree_size + 16
+    let ipv4_start: u64 = 0
+    if ip_version == 6 {
+        let cur: u64 = 0
+        for _ in 0..96 {
+            if cur >= node_count { break }
+            let .Some(next) = mmdb_read_record(v, cur, node_bytes, record_size, false) else { return .None }
+            cur = next
+        }
+        ipv4_start = cur
+    }
+    .Some(Mmdb {
+        data: raw,
+        node_count: node_count,
+        record_size: record_size,
+        node_bytes: node_bytes,
+        ip_version: ip_version,
+        data_start: data_start,
+        ipv4_start: ipv4_start,
+    })
+}
+
+/// Look up the lowercase ISO country code (e.g. `"cn"`, `"us"`) for an IPv4/IPv6 address.
+pub fn Mmdb.lookup_country(db: Mmdb, ip: std.sys.IpAddr) -> Option<str> {
+    let v = db.data.view_of()
+    let rec: u64 = match ip {
+        .V4(v4) => {
+            let cur = db.ipv4_start
+            let bits = v4.bits()
+            for i in 0..32 {
+                if cur >= db.node_count { break }
+                let right = ((bits >> (31 - i).to_u32()) & 1u32) != 0u32
+                let .Some(next) = mmdb_read_record(v, cur, db.node_bytes, db.record_size, right) else { return .None }
+                cur = next
+            }
+            cur
+        },
+        .V6(v6) => {
+            if db.ip_version != 6 {
+                return .None
+            }
+            let cur: u64 = 0
+            let oct = v6.octets()
+            for i in 0..128 {
+                if cur >= db.node_count { break }
+                let byte_val = oct[i / 8]
+                let shift = (7 - (i % 8)).to_u8()
+                let right = ((byte_val >> shift) & 1u8) != 0u8
+                let .Some(next) = mmdb_read_record(v, cur, db.node_bytes, db.record_size, right) else { return .None }
+                cur = next
+            }
+            cur
+        },
+    }
+    if rec <= db.node_count {
+        return .None
+    }
+    let rel = rec - db.node_count
+    if rel < 16 {
+        return .None
+    }
+    let data_at = db.data_start + (rel - 16)
+    if data_at >= v.len() {
+        return .None
+    }
+    if mmdb_map_get(v, db.data_start, data_at, "country", 0) is .Some(c_at) {
+        if mmdb_map_get(v, db.data_start, c_at, "iso_code", 0) is .Some(iso_at) {
+            if mmdb_read_str(v, db.data_start, iso_at, 0) is .Some((code, _)) {
+                return .Some(ascii_lower(code))
+            }
+        }
+    }
+    if mmdb_map_get(v, db.data_start, data_at, "registered_country", 0) is .Some(rc_at) {
+        if mmdb_map_get(v, db.data_start, rc_at, "iso_code", 0) is .Some(iso_at) {
+            if mmdb_read_str(v, db.data_start, iso_at, 0) is .Some((code, _)) {
+                return .Some(ascii_lower(code))
+            }
+        }
+    }
+    .None
+}
+
+test "mmdb v2 parser and country lookup (24-bit IPv4 tree with pointer)" {
+    // Build a minimal 1-node IPv4 MMDB (record_size=24):
+    // bit 0 == 0 (0.0.0.0/1) -> data offset 0: {"country": {"iso_code": "CN"}}
+    // bit 0 == 1 (128.0.0.0/1) -> data offset 23: {"country": {"iso_code": ptr(to "US")}}
+    let buf = std.bytes.Bytes.new()
+    // Data section layout:
+    // offset 0: map(1) "country" -> map(1) "iso_code" -> "CN" (23 bytes)
+    let data = std.bytes.Bytes.new()
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 7)
+    data.push_str("country")
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 8)
+    data.push_str("iso_code")
+    data.push_byte((2 << 5) | 2)
+    data.push_str("CN")
+    let off_us_str = data.len()
+    data.push_byte((2 << 5) | 2)
+    data.push_str("US")
+    let off_us_rec = data.len()
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 7)
+    data.push_str("country")
+    data.push_byte((7 << 5) | 1)
+    data.push_byte((2 << 5) | 8)
+    data.push_str("iso_code")
+    // Pointer (size=0) to off_us_str
+    data.push_byte((1 << 5) | 0)
+    data.push_byte(off_us_str.to_u8())
+
+    // Tree: node_count = 1, record_size = 24 (6 bytes)
+    // left = 1 + 16 + 0 = 17; right = 1 + 16 + off_us_rec
+    let left_rec: u64 = 1 + 16
+    let right_rec: u64 = 1 + 16 + off_us_rec
+    buf.push_byte(((left_rec >> 16) & 255).to_u8())
+    buf.push_byte(((left_rec >> 8) & 255).to_u8())
+    buf.push_byte((left_rec & 255).to_u8())
+    buf.push_byte(((right_rec >> 16) & 255).to_u8())
+    buf.push_byte(((right_rec >> 8) & 255).to_u8())
+    buf.push_byte((right_rec & 255).to_u8())
+    // 16-byte separator
+    for _ in 0..16 { buf.push_byte(0u8) }
+    buf.push_bytes(data.view_of())
+    // Metadata marker
+    buf.push_bytes([0xab, 0xcd, 0xef])
+    buf.push_str("MaxMind.com")
+    // Metadata map(3): node_count=1, record_size=24, ip_version=4
+    buf.push_byte((7 << 5) | 3)
+    buf.push_byte((2 << 5) | 10)
+    buf.push_str("node_count")
+    buf.push_byte((6 << 5) | 1)
+    buf.push_byte(1u8)
+    buf.push_byte((2 << 5) | 11)
+    buf.push_str("record_size")
+    buf.push_byte((5 << 5) | 1)
+    buf.push_byte(24u8)
+    buf.push_byte((2 << 5) | 10)
+    buf.push_str("ip_version")
+    buf.push_byte((5 << 5) | 1)
+    buf.push_byte(4u8)
+
+    let .Some(db) = parse_mmdb(move buf.into_vec()) else { assert false; return }
+    assert db.node_count == 1 && db.record_size == 24 && db.ip_version == 4
+    let .Some(c1) = db.lookup_country(.V4(std.sys.Ipv4Addr.parse("1.2.3.4")?)) else { assert false; return }
+    assert c1 == "cn"
+    let .Some(c2) = db.lookup_country(.V4(std.sys.Ipv4Addr.parse("203.0.113.5")?)) else { assert false; return }
+    assert c2 == "us"
+    assert db.lookup_country(.V6(std.sys.Ipv6Addr.parse("2001:db8::1")?)) is .None
+    assert parse_mmdb(move [1, 2, 3, 4]) is .None
+}
