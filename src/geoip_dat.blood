@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Parse one v2fly `CIDR` message: field 1 `ip` (4 or 16 bytes), field 2 `prefix`.
+priv fn parse_geoip_cidr(data: [u8]) -> Option<Cidr> {
+    let ip_start: u64 = 0
+    let ip_len: u64 = 0
+    let has_ip = false
+    let prefix: u64 = 0
+    let has_prefix = false
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 && field == 1 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            ip_start = body
+            ip_len = len
+            has_ip = true
+            at = body + len
+        } else if wire == 0 && field == 2 {
+            let .Some((v, after)) = pb_varint(data, next) else { return .None }
+            prefix = v
+            has_prefix = true
+            at = after
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    if !has_ip {
+        return .None
+    }
+    if ip_len == 4 {
+        let bits = if has_prefix { prefix } else { 32 }
+        if bits > 32 {
+            return .None
+        }
+        let b0 = data[ip_start].to_u64()
+        let b1 = data[ip_start + 1].to_u64()
+        let b2 = data[ip_start + 2].to_u64()
+        let b3 = data[ip_start + 3].to_u64()
+        let hi = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        .Some(Cidr { v6: false, bits: bits.to_u8(), hi: hi, lo: 0 })
+    } else if ip_len == 16 {
+        let bits = if has_prefix { prefix } else { 128 }
+        if bits > 128 {
+            return .None
+        }
+        let hi = std.bytes.load_u64_be(data, ip_start)
+        let lo = std.bytes.load_u64_be(data, ip_start + 8)
+        .Some(Cidr { v6: true, bits: bits.to_u8(), hi: hi, lo: lo })
+    } else {
+        .None
+    }
+}
+
+/// Parse one v2fly `GeoIP` message: field 1 `country_code`, field 2 repeated `CIDR`.
+priv fn parse_geoip_entry(data: [u8]) -> Option<(str, Vec<Cidr>)> {
+    let code = ""
+    let cidrs: Vec<Cidr> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            if field == 1 {
+                code = bytes_text(data[body..(body + len)])
+            } else if field == 2 {
+                let .Some(cidr) = parse_geoip_cidr(data[body..(body + len)]) else { return .None }
+                cidrs.push(cidr)
+            }
+            at = body + len
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    if code.len() == 0 {
+        return .None
+    }
+    .Some((ascii_lower(code), cidrs))
+}
+
+/// Parse a v2fly-style `geoip.dat` (`GeoIPList` protobuf) into lowercase country code -> CIDR list.
+pub fn parse_geoip_dat(data: [u8]) -> Option<Map<str, Vec<Cidr>>> {
+    let out: Map<str, Vec<Cidr>> = Map.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some((key, next)) = pb_varint(data, at) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 2 {
+            let .Some((len, body)) = pb_length(data, next) else { return .None }
+            if field == 1 {
+                let .Some(entry) = parse_geoip_entry(data[body..(body + len)]) else { return .None }
+                out.insert(entry.0, entry.1)
+            }
+            at = body + len
+        } else {
+            let .Some(after) = pb_skip(data, next, wire) else { return .None }
+            at = after
+        }
+    }
+    .Some(out)
+}
+
+test "geoip.dat protobuf parsing for IPv4 and IPv6" {
+    // GeoIPList { entry: GeoIP { country_code: "CN", cidr: [1.2.3.0/24, 2001:db8::/32] } }
+    let list = std.bytes.Bytes.new()
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(0x0a)
+    entry.push_byte(2)
+    entry.push_str("CN")
+    // CIDR 1: 1.2.3.0/24
+    let c1 = std.bytes.Bytes.new()
+    c1.push_byte(0x0a)
+    c1.push_byte(4)
+    c1.push_byte(1)
+    c1.push_byte(2)
+    c1.push_byte(3)
+    c1.push_byte(0)
+    c1.push_byte(0x10)
+    c1.push_byte(24)
+    // CIDR 2: 2001:db8::/32
+    let c2 = std.bytes.Bytes.new()
+    c2.push_byte(0x0a)
+    c2.push_byte(16)
+    c2.push_byte(0x20)
+    c2.push_byte(0x01)
+    c2.push_byte(0x0d)
+    c2.push_byte(0xb8)
+    for _ in 0..12 {
+        c2.push_byte(0)
+    }
+    c2.push_byte(0x10)
+    c2.push_byte(32)
+    for c in [c1.view_of(), c2.view_of()] {
+        entry.push_byte(0x12)
+        entry.push_byte(c.len().to_u8())
+        entry.push_bytes(c)
+    }
+    list.push_byte(0x0a)
+    list.push_byte(entry.len().to_u8())
+    list.push_bytes(entry.view_of())
+
+    let .Some(tables) = parse_geoip_dat(list.view_of()) else { assert false; return }
+    let .Some(cn) = tables.get_cloned("cn") else { assert false; return }
+    assert cn.len() == 2
+    let ipset = IpSet.from_cidrs(cn)
+    assert ipset.contains(.V4(std.sys.Ipv4Addr.parse("1.2.3.42")?))
+    assert !ipset.contains(.V4(std.sys.Ipv4Addr.parse("1.2.4.1")?))
+    assert ipset.contains(.V6(std.sys.Ipv6Addr.parse("2001:db8::1")?))
+    assert !ipset.contains(.V6(std.sys.Ipv6Addr.parse("2001:db9::1")?))
+
+    // Malformed / truncated / bad prefix must fail closed.
+    let bad_prefix: [u8; 8] = [0x0a, 0x04, 1, 2, 3, 4, 0x10, 33]
+    assert parse_geoip_cidr(bad_prefix) is .None
+    let bad_len: [u8; 5] = [0x0a, 0x03, 1, 2, 3]
+    assert parse_geoip_cidr(bad_len) is .None
+    let truncated: [u8; 2] = [0x0a, 0x10]
+    assert parse_geoip_dat(truncated) is .None
+}
