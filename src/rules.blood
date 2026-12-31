@@ -393,6 +393,7 @@ pub fn IpSet.contains(s: IpSet, ip: std.sys.IpAddr) -> bool {
 /// Compiled data for an external Mihomo-style rule provider.
 pub struct RuleProviderData {
     pub behavior: str
+    pub domain_trie: DomainTrie
     pub domains: Vec<str>
     pub ip_set: IpSet
     pub rules: Vec<Rule>
@@ -455,6 +456,9 @@ priv fn provider_hits(rs: RuleSet, name: str, ctx: MatchContext) -> bool {
     let .Some(prov) = rs.providers.get_view(name) else { return false }
     if prov.behavior == "domain" {
         if ctx.host.len() == 0 { return false }
+        if prov.domain_trie.hits(ctx.host) {
+            return true
+        }
         for d in prov.domains {
             if wildcard_match(ctx.host, d) {
                 return true
@@ -777,6 +781,7 @@ priv fn compile_one_rule(src: RuleSource, geo: Map<str, Vec<Cidr>>, has_mmdb: bo
 pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>>) -> RuleProviderData fails { ConfigError } {
     let behavior = ascii_lower(behavior_raw.trim())
     if behavior == "domain" {
+        let trie = DomainTrie.new()
         let domains: Vec<str> = []
         for line in text.lines() {
             let t = line.trim()
@@ -784,10 +789,13 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
             let clean = if t.starts_with("- ") { t[2..].trim() } else { t }
             let unquoted = clean.replace("'", "").replace("\"", "")
             if unquoted.len() > 0 && unquoted != "payload:" {
-                domains.push(ascii_lower(unquoted))
+                let low = ascii_lower(unquoted)
+                if !trie.insert(low) {
+                    domains.push(low)
+                }
             }
         }
-        RuleProviderData { behavior: "domain", domains: domains, ip_set: IpSet.empty(), rules: [] }
+        RuleProviderData { behavior: "domain", domain_trie: trie, domains: domains, ip_set: IpSet.empty(), rules: [] }
     } else if behavior == "ipcidr" {
         let cidrs: Vec<Cidr> = []
         for line in text.lines() {
@@ -799,7 +807,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
             let c = try { parse_cidr(unquoted)? } catch { std.Malformed { .. } => fail ConfigError { msg: "bad provider CIDR: $unquoted" } }
             cidrs.push(c)
         }
-        RuleProviderData { behavior: "ipcidr", domains: [], ip_set: IpSet.from_cidrs(cidrs), rules: [] }
+        RuleProviderData { behavior: "ipcidr", domain_trie: DomainTrie.new(), domains: [], ip_set: IpSet.from_cidrs(cidrs), rules: [] }
     } else if behavior == "classical" {
         let rules: Vec<Rule> = []
         let empty_prov: Map<str, RuleProviderData> = Map.new()
@@ -818,7 +826,7 @@ pub fn parse_rule_provider(behavior_raw: str, text: str, geo: Map<str, Vec<Cidr>
             }
             rules.push(compile_one_rule(src, geo, false, Map.new(), empty_prov, false, 0)?)
         }
-        RuleProviderData { behavior: "classical", domains: [], ip_set: IpSet.empty(), rules: rules }
+        RuleProviderData { behavior: "classical", domain_trie: DomainTrie.new(), domains: [], ip_set: IpSet.empty(), rules: rules }
     } else {
         fail ConfigError { msg: "unsupported rule provider behavior: $behavior_raw" }
     }

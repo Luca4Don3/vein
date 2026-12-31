@@ -88,3 +88,17 @@ pub fn bench_hchacha20(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_domain_trie_lookup(mut b: std.perf.Bencher) -> u64 {
+    let t = DomainTrie.new()
+    for i in 0..1000 {
+        let _ = t.insert("+.svc${i}.example.com")
+    }
+    let hits: u64 = 0
+    while b.step() {
+        if t.hits("api.svc512.example.com") {
+            hits = hits.wrapping_add(1)
+        }
+    }
+    hits
+}
