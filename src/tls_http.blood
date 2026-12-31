@@ -1,9 +1,60 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-/// Minimal blocking HTTPS GET used for control-plane fetches (providers and
-/// subscriptions). The data plane must not call this from the event loop.
-pub fn https_get(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+/// Parsed `subscription-userinfo` HTTP header fields.
+@derive(Copy, std.Json)
+pub struct SubscriptionInfo {
+    pub upload: u64 = 0
+    pub download: u64 = 0
+    pub total: u64 = 0
+    pub expire: u64 = 0
+}
+
+/// Parse a `subscription-userinfo` header value such as
+/// `upload=123; download=456; total=1000; expire=1700000000`.
+pub fn parse_subscription_userinfo(value: str) -> Option<SubscriptionInfo> {
+    let info = SubscriptionInfo {}
+    let found = false
+    for part in value.split(";") {
+        let p = part.trim()
+        if p.len() == 0 { continue }
+        let eq = try { p.find("=")? } catch { std.NotFound { .. } => p.len() }
+        if eq == p.len() { continue }
+        let k = ascii_lower(p[0..eq].trim())
+        let v_str = p[(eq + 1)..].trim()
+        let v_opt: Option<u64> = try { .Some(std.num.parse_u64(v_str)?) } catch { _ => .None }
+        let .Some(v) = v_opt else { continue }
+        if k == "upload" {
+            info.upload = v
+            found = true
+        } else if k == "download" {
+            info.download = v
+            found = true
+        } else if k == "total" {
+            info.total = v
+            found = true
+        } else if k == "expire" {
+            info.expire = v
+            found = true
+        }
+    }
+    if found { .Some(info) } else { .None }
+}
+
+priv fn extract_subinfo_header(raw: [u8]) -> Option<SubscriptionInfo> {
+    let .Some(end) = header_end(raw) else { return .None }
+    let head = bytes_text(raw[0..end])
+    for line in head.lines() {
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+        if colon == line.len() { continue }
+        if eq_ignore_ascii(line[0..colon].trim(), "subscription-userinfo") {
+            return parse_subscription_userinfo(line[(colon + 1)..].trim())
+        }
+    }
+    .None
+}
+
+priv fn https_get_raw(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let .Some(addr) = resolve_addr(host, port, mut Map.new()) else { return .None }
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(fd) = fd_opt else { return .None }
@@ -102,7 +153,14 @@ pub fn https_get(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8
     }
     let .Some((st, buf)) = finished else { return .None }
     st.close()
-    .Some(https_body(buf.view_of()))
+    .Some(buf.into_vec())
+}
+
+/// Minimal blocking HTTPS GET used for control-plane fetches (providers and
+/// subscriptions). The data plane must not call this from the event loop.
+pub fn https_get(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(raw) = https_get_raw(host, port, path, ca_path) else { return .None }
+    .Some(https_body(raw.view_of()))
 }
 
 priv fn https_body(raw: [u8]) -> Vec<u8> {
@@ -135,8 +193,7 @@ pub fn parse_fetch_url(url: str) -> Option<(str, str, u16, str)> {
     .Some((scheme, pair.0, pair.1, path))
 }
 
-/// Minimal blocking plain-HTTP GET for provider URLs.
-pub fn http_get(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns } {
+priv fn http_get_raw(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns } {
     let .Some(addr) = resolve_addr(host, port, mut Map.new()) else { return .None }
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(fd) = fd_opt else { return .None }
@@ -150,29 +207,44 @@ pub fn http_get(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.
         if got == 0 { closed = true }
     }
     std.sys.Net.close_quiet(fd)
-    .Some(https_body(buf.view_of()))
+    .Some(buf.into_vec())
+}
+
+/// Minimal blocking plain-HTTP GET for provider URLs.
+pub fn http_get(host: str, port: u16, path: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns } {
+    let .Some(raw) = http_get_raw(host, port, path) else { return .None }
+    .Some(https_body(raw.view_of()))
+}
+
+/// Fetch an http(s) URL, returning `(body, optional SubscriptionInfo)`.
+pub fn fetch_url_with_subinfo(url: str, ca: str) -> Option<(Vec<u8>, Option<SubscriptionInfo>)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some((scheme, host, port, path)) = parse_fetch_url(url) else { return .None }
+    let raw = if scheme == "https" {
+        https_get_raw(host, port, path, ca)
+    } else {
+        http_get_raw(host, port, path)
+    }
+    let .Some(r) = raw else { return .None }
+    let sub = extract_subinfo_header(r.view_of())
+    .Some((https_body(r.view_of()), sub))
 }
 
 /// Fetch an http(s) URL for remote rule providers.
 pub fn fetch_url(url: str, ca: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Some((scheme, host, port, path)) = parse_fetch_url(url) else { return .None }
-    if scheme == "https" {
-        https_get(host, port, path, ca)
-    } else {
-        http_get(host, port, path)
-    }
+    let .Some((body, _sub)) = fetch_url_with_subinfo(url, ca) else { return .None }
+    .Some(body)
 }
 
-/// Fetch a text provider, writing a local cache when configured and falling back
-/// to that cache if the network fetch fails.
-pub fn fetch_text_cached(url: str, ca: str, cache_path: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let body = fetch_url(url, ca)
-    if body is .Some(b) {
+/// Fetch a text provider with optional `subscription-userinfo` metadata, writing
+/// a local cache when configured and falling back to cache on network failure.
+pub fn fetch_text_cached_with_subinfo(url: str, ca: str, cache_path: str) -> Option<(str, Option<SubscriptionInfo>)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let fetched = fetch_url_with_subinfo(url, ca)
+    if fetched is .Some((b, sub)) {
         let text = bytes_text(b.view_of())
         if cache_path.len() > 0 {
             let _ = try { std.sys.Fs.write(cache_path, b)?; true } catch { std.sys.IoError { .. } => false }
         }
-        return .Some(text)
+        return .Some((text, sub))
     }
     let cache_ok = if cache_path.len() > 0 {
         try { std.sys.Fs.exists(cache_path)? } catch { std.sys.IoError { .. } => false }
@@ -181,9 +253,18 @@ pub fn fetch_text_cached(url: str, ca: str, cache_path: str) -> Option<str> need
     }
     if cache_ok {
         let cached: Option<str> = try { .Some(std.sys.Fs.read_text(cache_path)?) } catch { _ => .None }
-        return cached
+        if cached is .Some(t) {
+            return .Some((t, .None))
+        }
     }
     .None
+}
+
+/// Fetch a text provider, writing a local cache when configured and falling back
+/// to that cache if the network fetch fails.
+pub fn fetch_text_cached(url: str, ca: str, cache_path: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some((text, _sub)) = fetch_text_cached_with_subinfo(url, ca, cache_path) else { return .None }
+    .Some(text)
 }
 
 test "parse provider fetch urls" {
@@ -194,4 +275,13 @@ test "parse provider fetch urls" {
     let .Some(c) = parse_fetch_url("https://example.com") else { assert false; return }
     assert c.2 == 443 && c.3 == "/"
     assert parse_fetch_url("ftp://example.com/x") is .None
+}
+
+test "parse subscription-userinfo header" {
+    let .Some(s) = parse_subscription_userinfo("upload=1024; download=2048; total=1073741824; expire=1893456000") else { assert false; return }
+    assert s.upload == 1024 && s.download == 2048 && s.total == 1073741824 && s.expire == 1893456000
+    let resp = "HTTP/1.1 200 OK\r\nSubscription-Userinfo: Upload=10; Download=20; Total=100\r\n\r\nproxies: []\n"
+    let .Some(h) = extract_subinfo_header(std.bytes.of_str(resp)) else { assert false; return }
+    assert h.upload == 10 && h.download == 20 && h.total == 100 && h.expire == 0
+    assert parse_subscription_userinfo("bogus=abc") is .None
 }

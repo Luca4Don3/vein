@@ -253,8 +253,11 @@ synchronous, so a slow remote server can briefly delay other traffic.
 
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at
-`GET /providers/proxies`. A group can pull a provider's proxies with
-`use: [provider-name]`; explicit `proxies` and provider members are merged.
+`GET /providers/proxies` (including parsed `subscription-userinfo` headers as
+`subscriptionInfo` when returned by the remote server) with manual refresh on
+`PUT /providers/proxies/:name` (and `PUT /providers/rules/:name` for rule
+providers). A group can pull a provider's proxies with `use: [provider-name]`;
+explicit `proxies` and provider members are merged.
 For remote providers `path` is an optional local cache with offline fallback.
 Remote fetches happen during config load and hot reload, then are refreshed when
 `interval` in YAML (`interval_s` in JSON) elapses, in seconds; the default is
@@ -263,7 +266,7 @@ reload path with the current config file, so it rebuilds outbounds, groups,
 rules and DNS tables while keeping the previous config if loading or fetching
 fails; rule-provider due times are preserved. Fetches are synchronous, so a
 slow remote provider can delay startup or briefly pause the event loop.
-Subscription metadata and provider health checks remain future work.
+Provider health checks remain future work.
 
 ### Rule semantics
 
