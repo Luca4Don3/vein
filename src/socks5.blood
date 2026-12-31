@@ -374,6 +374,73 @@ pub fn client_request(host: str, port: u16) -> Vec<u8> {
     out
 }
 
+/// Build a SOCKS5 `UDP ASSOCIATE` (`CMD=3`, `0.0.0.0:0`) client request.
+pub fn client_udp_associate() -> Vec<u8> {
+    [5u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+priv fn is_unspecified_v4(v4: std.sys.Ipv4Addr) -> bool {
+    let o = v4.octets()
+    o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+}
+
+priv fn is_unspecified_v6(v6: std.sys.Ipv6Addr) -> bool {
+    let o = v6.octets()
+    for i in 0..16 {
+        if o[i] != 0 { return false }
+    }
+    true
+}
+
+/// Parse an upstream SOCKS5 `UDP ASSOCIATE` reply and return its relay `BND.ADDR:BND.PORT`.
+/// Substitutes `server_ip` when `BND.ADDR` is `0.0.0.0` or `::`.
+pub fn parse_udp_associate_reply(buf: [u8], server_ip: std.sys.IpAddr) -> Option<std.sys.SocketAddr> {
+    if buf.len() < 10 || buf[0] != 5 || buf[1] != 0 {
+        return .None
+    }
+    let atyp = buf[3]
+    if atyp == 1 {
+        let ip = std.sys.Ipv4Addr.from_octets([buf[4], buf[5], buf[6], buf[7]])
+        let port = ((buf[8].to_u16()) << 8) | buf[9].to_u16()
+        if port == 0 { return .None }
+        if is_unspecified_v4(ip) {
+            .Some(std.sys.SocketAddr.from_ip(server_ip, port))
+        } else {
+            .Some(std.sys.SocketAddr.v4(ip, port))
+        }
+    } else if atyp == 4 {
+        if buf.len() < 22 { return .None }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ])
+        let port = ((buf[20].to_u16()) << 8) | buf[21].to_u16()
+        if port == 0 { return .None }
+        if is_unspecified_v6(ip) {
+            .Some(std.sys.SocketAddr.from_ip(server_ip, port))
+        } else {
+            .Some(std.sys.SocketAddr.v6(ip, port))
+        }
+    } else {
+        .None
+    }
+}
+
+test "upstream socks5 UDP ASSOCIATE request and reply parsing" {
+    let req = client_udp_associate()
+    assert req.len() == 10 && req[0] == 5 && req[1] == 3
+    let srv = std.sys.IpAddr.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?)
+    // Explicit IPv4 relay
+    let .Some(r1) = parse_udp_associate_reply([5, 0, 0, 1, 10, 0, 0, 9, 0x1f, 0x90], srv) else { assert false; return }
+    assert r1.text() == "10.0.0.9:8080"
+    // Unspecified 0.0.0.0 substitutes server IP
+    let .Some(r2) = parse_udp_associate_reply([5, 0, 0, 1, 0, 0, 0, 0, 0x1f, 0x90], srv) else { assert false; return }
+    assert r2.text() == "10.0.0.2:8080"
+    // Non-zero REP or zero port rejected
+    assert parse_udp_associate_reply([5, 1, 0, 1, 10, 0, 0, 9, 0x1f, 0x90], srv) is .None
+    assert parse_udp_associate_reply([5, 0, 0, 1, 10, 0, 0, 9, 0, 0], srv) is .None
+}
+
 test "server greeting and request parsing" {
     let g = parse_greeting([5, 1, 0])
     let .Ok(greet) = g else { assert false; return }

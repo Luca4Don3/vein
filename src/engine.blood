@@ -107,6 +107,9 @@ pub struct Session {
     pub udp_ss_addr: Option<std.sys.SocketAddr>,
     pub udp_ss_cipher: SsCipher,
     pub udp_ss_pass: str,
+    pub udp_socks_ctrl_fd: i32,
+    pub udp_socks_relay: Option<std.sys.SocketAddr>,
+    pub udp_socks_name: str,
     pub udp_ss2022_sid: u64,
     pub udp_ss2022_pid: u64,
     pub udp_dests: Vec<str>,
@@ -198,6 +201,9 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         udp_ss_addr: .None,
         udp_ss_cipher: .Aes128Gcm,
         udp_ss_pass: "",
+        udp_socks_ctrl_fd: -1,
+        udp_socks_relay: .None,
+        udp_socks_name: "",
         udp_ss2022_sid: 0,
         udp_ss2022_pid: 0,
         udp_dests: [],
@@ -434,6 +440,10 @@ pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll,
     if s.udp_up_fd >= 0 {
         unwatch(mut poll, s.udp_up_fd)
         close_raw(s.udp_up_fd)
+    }
+    if s.udp_socks_ctrl_fd >= 0 {
+        close_raw(s.udp_socks_ctrl_fd)
+        s.udp_socks_ctrl_fd = -1
     }
 }
 
