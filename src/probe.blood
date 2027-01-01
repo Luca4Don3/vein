@@ -37,11 +37,20 @@ pub struct ActiveProbe {
     pub started_ms: u64
     pub deadline_ms: u64
     pub api_session_id: u64
+    pub group_id: u64
+    pub group_member: str
+}
+
+pub struct GroupDelay {
+    pub api_session_id: u64
+    pub remaining: u64
+    pub results: Map<str, u64>
 }
 
 pub struct ProbeManager {
     pub active: Map<u64, ActiveProbe>
     pub next_id: u64
+    pub next_group: u64
     pub last_sweep_ms: u64
     pub interval_ms: u64
 }
@@ -50,6 +59,7 @@ pub fn ProbeManager.new(interval_ms: u64) -> ProbeManager {
     ProbeManager {
         active: Map.new(),
         next_id: 1,
+        next_group: 1,
         last_sweep_ms: 0,
         interval_ms: interval_ms,
     }
@@ -102,7 +112,11 @@ priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_
 priv fn probe_fail(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, status: u16, reason: str, msg: str, now: u64) needs { std.sys.Poll, std.sys.Net } {
     close_probe_fd(mut poll, p)
     srv.pm.record_failure(p.proxy_name, now)
-    finish_api_probe(mut srv, mut poll, p.api_session_id, status, reason, "{\"message\":\"$msg\"}")
+    if p.group_id > 0 {
+        finish_group_probe(mut srv, mut poll, p.group_id, p.group_member, 0)
+    } else {
+        finish_api_probe(mut srv, mut poll, p.api_session_id, status, reason, "{\"message\":\"$msg\"}")
+    }
 }
 
 priv fn probe_succeed(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, now: u64) needs { std.sys.Poll, std.sys.Net } {
@@ -110,7 +124,39 @@ priv fn probe_succeed(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe,
     let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
     let delay = if elapsed == 0 { 1 } else { elapsed }
     srv.pm.record_success(p.proxy_name, delay, now)
-    finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", "{\"delay\":$delay}")
+    if p.group_id > 0 {
+        finish_group_probe(mut srv, mut poll, p.group_id, p.group_member, delay)
+    } else {
+        finish_api_probe(mut srv, mut poll, p.api_session_id, 200, "OK", "{\"delay\":$delay}")
+    }
+}
+
+priv fn group_delay_body(results: Map<str, u64>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    let first = true
+    for name in results.keys_view() {
+        if !first { out.push_byte(',') }
+        json_escape(mut out, name)
+        out.push_byte(':')
+        out.push_u64(results.get_cloned(name) ?? 0)
+        first = false
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn finish_group_probe(mut srv: Server, mut poll: std.sys.Poller, gid: u64, member: str, delay: u64) needs { std.sys.Poll, std.sys.Net } {
+    let held = srv.group_delays.remove(gid)
+    let .Some(g) = held else { return }
+    g.results.insert(member.clone(), delay)
+    if g.remaining > 0 { g.remaining -= 1 }
+    if g.remaining == 0 && srv.sessions.contains(g.api_session_id) {
+        let body = group_delay_body(g.results)
+        finish_api_probe(mut srv, mut poll, g.api_session_id, 200, "OK", body)
+    } else {
+        srv.group_delays.insert(gid, g)
+    }
 }
 
 pub fn close_probe_fd(mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll, std.sys.Net } {
@@ -209,7 +255,7 @@ priv fn probe_sync_interest(mut poll: std.sys.Poller, p: ActiveProbe) needs { st
 
 /// Start a non-blocking TCP or end-to-end HTTP delay probe for a concrete outbound.
 /// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
-pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64, group_id: u64, group_member: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     if ob.kind is .Reject {
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
@@ -280,6 +326,8 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             started_ms: now,
             deadline_ms: now + lim,
             api_session_id: api_session_id,
+            group_id: group_id,
+            group_member: group_member.clone(),
         }
         if !probe_begin_proto(mut p, unix_secs()) {
             close_raw(parent_raw)
@@ -355,6 +403,8 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
                 started_ms: now,
                 deadline_ms: now + lim,
                 api_session_id: api_session_id,
+                group_id: group_id,
+                group_member: group_member.clone(),
             }
             if !probe_begin_proto(mut p, unix_secs()) {
                 close_raw(raw)
@@ -415,6 +465,8 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
                 started_ms: now,
                 deadline_ms: now + lim,
                 api_session_id: api_session_id,
+                group_id: group_id,
+                group_member: group_member.clone(),
             })
             true
         },
@@ -692,7 +744,11 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
         if held is .Some(p) {
             close_probe_fd(mut poll, p)
             srv.pm.record_failure(p.proxy_name, now)
-            finish_api_probe(mut srv, mut poll, p.api_session_id, 504, "Gateway Timeout", "{\"message\":\"timeout\"}")
+            if p.group_id > 0 {
+                finish_group_probe(mut srv, mut poll, p.group_id, p.group_member, 0)
+            } else {
+                finish_api_probe(mut srv, mut poll, p.api_session_id, 504, "Gateway Timeout", "{\"message\":\"timeout\"}")
+            }
         }
     }
     if srv.probes.interval_ms > 0 {
@@ -702,7 +758,7 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             let outs = srv.outbounds.clone()
             for ob in outs {
                 if !(ob.kind is .Direct | .Reject) {
-                    let _ = start_probe(mut srv, mut poll, ob, "", srv.cfg.timeouts.connect_ms, 0)
+                    let _ = start_probe(mut srv, mut poll, ob, "", srv.cfg.timeouts.connect_ms, 0, 0, "")
                 }
             }
         }
@@ -726,7 +782,7 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
                 let resolved = srv.pm.resolve(member, url.clone(), srv.outbounds)
                 let ob = resolved.0
                 if !(ob.kind is .Reject) {
-                    let _ = start_probe(mut srv, mut poll, ob, url.clone(), srv.cfg.timeouts.connect_ms, 0)
+                    let _ = start_probe(mut srv, mut poll, ob, url.clone(), srv.cfg.timeouts.connect_ms, 0, 0, "")
                 }
             }
         }

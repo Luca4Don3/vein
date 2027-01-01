@@ -813,6 +813,42 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     if method == "GET" && path == "/group" {
         return http_reply(mut s, 200, "OK", group_list_json(srv))
     }
+    if method == "GET" && path.starts_with("/group/") && path.ends_with("/delay") {
+        let rest = path[7..]
+        let gname = url_decode(rest[0..(rest.len() - 6)])
+        let .Some(g) = srv.pm.groups.get_view(gname) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"group not found\"}")
+        }
+        let members = g.proxies.clone()
+        let url = query_param_str(query, "url") ?? g.url.clone()
+        let timeout = query_param_u64(query, "timeout", 5000)
+        if members.len() == 0 {
+            return http_reply(mut s, 503, "Service Unavailable", "{\"message\":\"empty group\"}")
+        }
+        if url.len() > 0 && parse_probe_http_url(url) is .None {
+            return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid probe url\"}")
+        }
+        let gid = srv.probes.next_group
+        srv.probes.next_group += 1
+        srv.group_delays.insert(gid, GroupDelay { api_session_id: s.id, remaining: members.len(), results: Map.new() })
+        for member in members {
+            let resolved = srv.pm.resolve(member.clone(), url.clone(), srv.outbounds)
+            let ob = resolved.0
+            let in_flight = start_probe(mut srv, mut poll, ob, url.clone(), timeout, 0, gid, member.clone())
+            if !in_flight {
+                let d = srv.pm.delay_of(ob.name)
+                finish_group_probe(mut srv, mut poll, gid, member.clone(), d)
+            }
+        }
+        let done = if srv.group_delays.get_view(gid) is .Some(g) { g.remaining == 0 } else { true }
+        if done {
+            let held = srv.group_delays.remove(gid)
+            let body = if held is .Some(g) { group_delay_body(g.results) } else { "{}" }
+            return http_reply(mut s, 200, "OK", body)
+        }
+        s.phase = .ApiWait
+        return true
+    }
     if method == "GET" && path == "/providers/proxies" {
         return http_reply(mut s, 200, "OK", providers_proxies_json(srv))
     }
@@ -949,7 +985,7 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
             if url.len() > 0 && parse_probe_http_url(url) is .None {
                 return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid probe url\"}")
             }
-            let in_flight = start_probe(mut srv, mut poll, ob, url, timeout, s.id)
+            let in_flight = start_probe(mut srv, mut poll, ob, url, timeout, s.id, 0, "")
             if in_flight {
                 s.phase = .ApiWait
                 return true

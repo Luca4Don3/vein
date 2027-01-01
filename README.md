@@ -95,8 +95,9 @@ proxy-provider fetches use the same early, unaudited Blood TLS stack over HTTPS.
     [examples/mihomo.json](examples/mihomo.json)).
   - Loopback HTTP API with optional Bearer `api_secret` (or `?token=`) and CORS:
     `GET /health`, `GET /stats`, `GET /version`, `GET/PATCH/PUT /configs`
-(live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
-    `GET /proxies/:name/delay`, `GET /group`, `GET /rules`,
+    (live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
+    `GET /proxies/:name/delay`, `GET /group`, `GET /group/:name/delay`,
+    `GET /rules`,
     `GET /providers/proxies`, `GET /providers/rules`,
     `GET/DELETE /connections` (RFC3339 `start` plus numeric `start_ms`),
     `DELETE /connections/:id`,
@@ -109,8 +110,10 @@ proxy-provider fetches use the same early, unaudited Blood TLS stack over HTTPS.
     graceful shutdown via Blood `std.sys.Signals`.
   - Non-blocking active delay probing: fast TCP connect **and** end-to-end HTTP
     `url-test` probes (`GET /proxies/:name/delay?url=...&timeout=...`) through
-    any outbound (including SS/VLESS/WS/Trojan and VLESS-TLS via the TLS
-    bridge) with timestamped delay history ring.
+    any outbound (including SS/VLESS/WS/Trojan and VLESS-TLS) with timestamped
+    delay history ring. `GET /group/:name/delay` starts probes for every
+    member and returns one `{member: delay_ms}` object when all finish
+    (failed members report `0`).
   - Per-session idle timeout, connect timeout, non-blocking relay, backpressure
     and half-close handling; 1 MiB transfers verified byte-for-byte.
 
