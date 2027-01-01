@@ -115,13 +115,21 @@ pub struct Session {
     pub udp_socks_relay: Option<std.sys.SocketAddr>,
     pub udp_socks_name: str,
     pub udp_vless_fd: i32,
-    pub udp_vless_ctrl: i32,
+    pub udp_vless_tls: Option<std.SlotMap.Key<TlsConn>>,
+    pub udp_vless_ready: bool,
+    pub udp_vless_wants_write: bool,
+    pub udp_vless_out: std.bytes.Bytes,
+    pub udp_vless_deadline: u64,
     pub udp_vless_rx: VlessRx,
     pub udp_vless_buf: std.bytes.Bytes,
     pub udp_vless_key: str,
     pub udp_vless_dest: Dest,
     pub udp_trojan_fd: i32,
-    pub udp_trojan_ctrl: i32,
+    pub udp_trojan_tls: Option<std.SlotMap.Key<TlsConn>>,
+    pub udp_trojan_ready: bool,
+    pub udp_trojan_wants_write: bool,
+    pub udp_trojan_out: std.bytes.Bytes,
+    pub udp_trojan_deadline: u64,
     pub udp_trojan_buf: std.bytes.Bytes,
     pub udp_trojan_name: str,
     pub udp_ss2022_sid: u64,
@@ -224,13 +232,21 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         udp_socks_relay: .None,
         udp_socks_name: "",
         udp_vless_fd: -1,
-        udp_vless_ctrl: -1,
+        udp_vless_tls: .None,
+        udp_vless_ready: false,
+        udp_vless_wants_write: false,
+        udp_vless_out: std.bytes.Bytes.new(),
+        udp_vless_deadline: 0,
         udp_vless_rx: VlessRx.new(),
         udp_vless_buf: std.bytes.Bytes.new(),
         udp_vless_key: "",
         udp_vless_dest: Dest { host: "", port: 0, ip: .None, literal: false },
         udp_trojan_fd: -1,
-        udp_trojan_ctrl: -1,
+        udp_trojan_tls: .None,
+        udp_trojan_ready: false,
+        udp_trojan_wants_write: false,
+        udp_trojan_out: std.bytes.Bytes.new(),
+        udp_trojan_deadline: 0,
         udp_trojan_buf: std.bytes.Bytes.new(),
         udp_trojan_name: "",
         udp_ss2022_sid: 0,
@@ -484,24 +500,8 @@ pub fn close_fds(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) need
         close_raw(s.udp_socks_ctrl_fd)
         s.udp_socks_ctrl_fd = -1
     }
-    if s.udp_vless_fd >= 0 {
-        unwatch(mut poll, s.udp_vless_fd)
-        close_raw(s.udp_vless_fd)
-        s.udp_vless_fd = -1
-    }
-    if s.udp_vless_ctrl >= 0 {
-        close_raw(s.udp_vless_ctrl)
-        s.udp_vless_ctrl = -1
-    }
-    if s.udp_trojan_fd >= 0 {
-        unwatch(mut poll, s.udp_trojan_fd)
-        close_raw(s.udp_trojan_fd)
-        s.udp_trojan_fd = -1
-    }
-    if s.udp_trojan_ctrl >= 0 {
-        close_raw(s.udp_trojan_ctrl)
-        s.udp_trojan_ctrl = -1
-    }
+    close_vless_udp(mut srv, mut poll, mut s)
+    close_trojan_udp(mut srv, mut poll, mut s)
 }
 
 pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
@@ -592,7 +592,7 @@ pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
     for k in srv.probes.active.keys_view() { pids.push(k) }
     for pid in pids {
         if srv.probes.active.remove(pid) is .Some(p) {
-            close_probe_fd(mut poll, p)
+            close_probe_fd(mut srv, mut poll, p)
         }
     }
     for l in srv.listeners {
@@ -618,7 +618,7 @@ pub fn close_server(move srv: Server) needs { std.sys.Net } {
     }
 }
 
-pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.sys.Signals, std.os.Libc } {
+pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Signals, std.os.Libc } {
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
@@ -702,7 +702,7 @@ pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalW
     }
 }
 
-priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
+priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, readable: bool, writable: bool, dead: bool) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
     let id = raw >> 1
     let is_upstream = (raw & 1) == 1
     let held = srv.sessions.remove(id)

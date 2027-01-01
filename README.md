@@ -21,8 +21,9 @@ The proxy data plane does not terminate inbound TLS: HTTPS through `direct` is
 passed through as opaque bytes. Outbound TLS for Trojan and for VLESS with
 `tls: true` runs in-process; linear TLS state lives in a Server-level
 `std.SlotMap<TlsConn>` rather than inside the `Map<u64, Session>`. TLS URL
-health probes still use a short-lived bridge child. Control-plane
-proxy-provider fetches use the same early, unaudited Blood TLS stack over HTTPS.
+health probes and Trojan/VLESS UDP-over-TCP also use the same native TLS state.
+Control-plane proxy-provider fetches use the same early, unaudited Blood TLS
+stack over HTTPS.
 
 ## What works today
 
@@ -366,8 +367,6 @@ src/socks5.blood        SOCKS5 server/client codec, auth and UDP packet codec
 src/udp_relay.blood     SOCKS5 UDP ASSOCIATE relay (Direct/SOCKS5/SS/SS2022/VLESS/Trojan)
 src/tls_http.blood      HTTPS client for provider fetches & subscription-userinfo parsing
 src/tls_session.blood   in-process linear TLS state and relay helpers (Server SlotMap)
-src/tls_bridge.blood    TLS bridge child (--tls-bridge, ALPN) for probes and UDP-over-TCP
-src/tls_worker.blood    in-process PoolTasks TLS bridge worker pool over Channel
 src/parallel_fetch.blood PoolTasks bounded concurrent remote provider fetcher
 src/rule_refresh.blood  periodic remote rule-provider refresh
 src/provider_refresh.blood periodic remote proxy-provider refresh via hot reload
@@ -478,14 +477,12 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
   AEAD-1 UDP), VLESS v0 TCP (optionally over TLS) and Trojan TCP over TLS. No
   VMess, TUIC, Hysteria or WireGuard outbounds yet; adding one means a handshake
   plus a stream transformer.
-- Trojan and VLESS-TLS keep their linear handshake/stream in a Server-level
-  `std.SlotMap`; there is no child process per data connection. TLS URL health
-  probes still spawn one short-lived bridge child per probe (Linux
-  `/proc/self/exe`), because the probe state machine has no linear TLS slot.
-  Probe children share the same user and inherited stdio, not a sandbox.
+- Trojan, VLESS-TLS and their UDP-over-TCP relays keep linear handshakes and
+  streams in a Server-level `std.SlotMap`; there is no child process or
+  socketpair on any TLS path, including URL health probes.
 - URL health probes are implemented for direct/SOCKS5/HTTP/Shadowsocks, VLESS,
-  and Trojan/VLESS-TLS through the TLS bridge. Bare periodic probes (no URL)
-  for Trojan/VLESS-TLS still use a direct TCP connect and do not verify TLS or
+  and Trojan/VLESS-TLS through native TLS. Bare periodic probes (no URL) for
+  Trojan/VLESS-TLS still use a direct TCP connect and do not verify TLS or
   exercise the proxy protocol.
 - Single-threaded; CPU-bound crypto runs on the event loop and will need a
   worker pool or per-connection tasks at higher throughput.
@@ -495,25 +492,21 @@ env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy sh scripts/smoke.sh
 - While Blood is pre-alpha, use this behind a real proxy/tunnel for evaluation,
   not as the only security boundary.
 
-## TLS data plane and probe bridge
+## TLS data plane
 
 Blood 0.0.24's `tls.io.Handshake` and `tls.io.Stream` are linear types, while
 `Server.sessions` is a `Map<u64, Session>` and collections require `Discard`
 elements. Vein therefore keeps TLS handshakes and streams in a Server-level
 `std.SlotMap<TlsConn>`: `SlotMap<T: ?Discard>` accepts linear values, and
-`Session` holds only a copyable slot key. The event loop drives the handshake,
-writes `to_up` and reads plaintext through the stream; no socketpair or child
-process is involved on the data path.
+`Session`/`ActiveProbe` hold only copyable slot keys. The event loop drives
+the handshake, writes `to_up` and reads plaintext through the stream; no
+socketpair or child process is involved. The same SlotMap backs TLS URL
+health probes and Trojan/VLESS UDP-over-TCP relays, which drive the handshake
+from their own state machines.
 
-TLS URL health probes still use `vein --tls-bridge <fd> <ctrl-fd> <addr> <sni>
-[ca]` through `posix_spawnp` and a Unix socketpair. That child owns the linear
-TLS state while the probe state machine speaks the proxy protocol. The child is
-reaped automatically via `SIGCHLD` and exits when its control socket closes.
-
-Native TLS currently covers TCP CONNECT outbounds; Trojan/VLESS UDP-over-TCP
-relay and URL probes still use the bridge. Neither path supports certificate
-pinning, skipping verification, REALITY or post-quantum groups. The TLS stack
-remains Blood's early, unaudited implementation.
+No TLS path supports certificate pinning, skipping verification, REALITY or
+post-quantum groups. The TLS stack remains Blood's early, unaudited
+implementation.
 
 ## Security notes
 

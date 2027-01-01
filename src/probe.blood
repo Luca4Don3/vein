@@ -6,6 +6,7 @@ pub const TOKEN_PROBE: u64 = 1 << 58
 @derive(Copy)
 pub enum ProbePhase {
     TcpConnect
+    TlsHandshake
     WsHandshake
     SocksHello
     SocksAuth
@@ -17,7 +18,6 @@ pub enum ProbePhase {
 pub struct ActiveProbe {
     pub id: u64
     pub fd: i32
-    pub bridge_ctrl: i32
     pub ob: Outbound
     pub proxy_name: str
     pub phase: ProbePhase
@@ -39,6 +39,8 @@ pub struct ActiveProbe {
     pub api_session_id: u64
     pub group_id: u64
     pub group_member: str
+    pub tls_key: Option<std.SlotMap.Key<TlsConn>>
+    pub tls_wants_write: bool
 }
 
 pub struct GroupDelay {
@@ -110,7 +112,7 @@ priv fn finish_api_probe(mut srv: Server, mut poll: std.sys.Poller, api_session_
 }
 
 priv fn probe_fail(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, status: u16, reason: str, msg: str, now: u64) needs { std.sys.Poll, std.sys.Net } {
-    close_probe_fd(mut poll, p)
+    close_probe_fd(mut srv, mut poll, p)
     srv.pm.record_failure(p.proxy_name, now)
     if p.group_id > 0 {
         finish_group_probe(mut srv, mut poll, p.group_id, p.group_member, 0)
@@ -120,7 +122,7 @@ priv fn probe_fail(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, st
 }
 
 priv fn probe_succeed(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe, now: u64) needs { std.sys.Poll, std.sys.Net } {
-    close_probe_fd(mut poll, p)
+    close_probe_fd(mut srv, mut poll, p)
     let elapsed = if now >= p.started_ms { now - p.started_ms } else { 1 }
     let delay = if elapsed == 0 { 1 } else { elapsed }
     srv.pm.record_success(p.proxy_name, delay, now)
@@ -159,11 +161,17 @@ priv fn finish_group_probe(mut srv: Server, mut poll: std.sys.Poller, gid: u64, 
     }
 }
 
-pub fn close_probe_fd(mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll, std.sys.Net } {
+pub fn close_probe_fd(mut srv: Server, mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll, std.sys.Net } {
     unwatch(mut poll, p.fd)
-    close_raw(p.fd)
-    if p.bridge_ctrl >= 0 {
-        close_raw(p.bridge_ctrl)
+    let key = p.tls_key
+    if key is .Some(k) {
+        let held = std.SlotMap.remove(mut srv.tls, k)
+        match held {
+            .Some(c) => c.close(),
+            .None => (),
+        }
+    } else if p.fd >= 0 {
+        close_raw(p.fd)
     }
 }
 
@@ -245,17 +253,121 @@ priv fn probe_begin_proto(mut p: ActiveProbe, now_unix: u64) -> bool needs { std
 }
 
 priv fn probe_sync_interest(mut poll: std.sys.Poller, p: ActiveProbe) needs { std.sys.Poll } {
-    let want_w = (p.phase is .TcpConnect) || p.to_up.len() > 0
-    let want_r = !(p.phase is .TcpConnect)
+    let want_w = (p.phase is .TcpConnect) || p.to_up.len() > 0 || p.tls_wants_write
+    let want_r = if p.phase is .TlsHandshake { !p.tls_wants_write } else { !(p.phase is .TcpConnect) }
     let empty = std.sys.Interest.empty()
     let with_r = if want_r { empty.union(std.sys.Interest.of(.Readable)) } else { empty }
     let interest = if want_w { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
     let _ = rewatch(mut poll, p.fd, TOKEN_PROBE | p.id, interest)
 }
 
+priv fn begin_probe_tls(mut srv: Server, mut p: ActiveProbe) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if p.fd < 0 {
+        return false
+    }
+    let cfg_opt = tls_client_config(p.ob)
+    let .Some(cfg) = cfg_opt else {
+        close_raw(p.fd)
+        p.fd = -1
+        return false
+    }
+    let seed_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { _ => .None }
+    let .Some(raw_seed) = seed_opt else {
+        close_raw(p.fd)
+        p.fd = -1
+        return false
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = raw_seed[i] }
+    let rem = if p.deadline_ms > now_ms() { p.deadline_ms - now_ms() } else { 1 }
+    let hs = tls.io.Handshake.client(cfg, std.os.from_raw(p.fd), seed, std.sys.Clock.wall(), now_ms(), rem)
+    p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.handshaking(move hs)))
+    p.tls_wants_write = true
+    p.phase = .TlsHandshake
+    true
+}
+
+priv fn probe_tls_flush(mut srv: Server, mut p: ActiveProbe) -> bool needs { std.sys.Net } {
+    let .Some(key) = p.tls_key else { return false }
+    let held = std.SlotMap.remove(mut srv.tls, key)
+    p.tls_key = .None
+    let .Some(conn) = held else { return false }
+    let stream_opt = std.Option.take(mut conn.stream)
+    let .Some(stream) = stream_opt else {
+        conn.close()
+        return false
+    }
+    let failed = false
+    while p.to_up.len() > 0 && !failed {
+        let (next, flow) = stream.write(p.to_up.view_of())
+        stream = next
+        match flow {
+            .Moved { n } => { p.to_up.consume(n) },
+            .Blocked => {
+                let flushed = stream.flush()
+                if flushed is .Failed { failed = true } else { break }
+            },
+            _ => { failed = true },
+        }
+    }
+    if !failed {
+        if stream.flush() is .Failed { failed = true }
+    }
+    if failed {
+        stream.close()
+        conn.close()
+        p.fd = -1
+        return false
+    }
+    p.tls_wants_write = stream.wants_write()
+    conn.close()
+    p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move stream)))
+    true
+}
+
+/// 0 = moved, 1 = ended, 2 = failed, 3 = blocked.
+priv fn probe_tls_read(mut srv: Server, mut p: ActiveProbe, mut dst: std.bytes.Bytes) -> u8 needs { std.sys.Net } {
+    let .Some(key) = p.tls_key else { return 2 }
+    let held = std.SlotMap.remove(mut srv.tls, key)
+    p.tls_key = .None
+    let .Some(conn) = held else { return 2 }
+    let stream_opt = std.Option.take(mut conn.stream)
+    let .Some(stream) = stream_opt else {
+        conn.close()
+        return 2
+    }
+    let (next, flow) = stream.read(mut dst)
+    match flow {
+        .Failed { error: _ } => {
+            next.close()
+            conn.close()
+            p.fd = -1
+            2
+        },
+        .Moved { n: _ } => {
+            p.tls_wants_write = next.wants_write()
+            conn.close()
+            p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move next)))
+            0
+        },
+        .Blocked => {
+            p.tls_wants_write = next.wants_write()
+            conn.close()
+            p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move next)))
+            3
+        },
+        .Ended => {
+            p.tls_wants_write = next.wants_write()
+            conn.close()
+            p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move next)))
+            1
+        },
+    }
+}
+
 /// Start a non-blocking TCP or end-to-end HTTP delay probe for a concrete outbound.
 /// Returns `true` if a probe is in-flight asynchronously, `false` if it completed synchronously.
-pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64, group_id: u64, group_member: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url: str, timeout_ms: u64, api_session_id: u64, group_id: u64, group_member: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
     let now = now_ms()
     if ob.kind is .Reject {
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"rejected\"}")
@@ -284,80 +396,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
         return false
     }
     let lim = if timeout_ms == 0 { 5000 } else { timeout_ms }
-    let use_bridge = (ob.kind is .Trojan || (ob.kind is .Vless && ob.tls)) && is_http
-    if use_bridge {
-        let sni = if ob.sni.len() > 0 { ob.sni.clone() } else { ob.server.clone() }
-        let bridge_opt = spawn_tls_bridge_alpn(addr, sni, ob.ca.clone(), ob.alpn.clone())
-        let .Some(bridge_fds) = bridge_opt else {
-            srv.pm.record_failure(ob.name, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"bridge spawn failed\"}")
-            return false
-        }
-        let (parent_raw, ctrl_raw) = bridge_fds
-        if !set_nonblocking_raw(parent_raw) {
-            close_raw(parent_raw)
-            close_raw(ctrl_raw)
-            srv.pm.record_failure(ob.name, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"nonblock failed\"}")
-            return false
-        }
-        let pid = srv.probes.next_id
-        srv.probes.next_id += 1
-        let p = ActiveProbe {
-            id: pid,
-            fd: parent_raw,
-            bridge_ctrl: ctrl_raw,
-            ob: ob.clone(),
-            proxy_name: ob.name.clone(),
-            phase: .HttpRead,
-            is_http: true,
-            target_host: target_host,
-            target_port: target_port,
-            target_path: target_path,
-            has_ws: false,
-            ws_key: "",
-            ws_raw_in: std.bytes.Bytes.new(),
-            has_ss: false,
-            ss: SsStream.empty(),
-            has_vless: false,
-            vless_rx: VlessRx.new(),
-            to_up: std.bytes.Bytes.new(),
-            rx_buf: std.bytes.Bytes.new(),
-            started_ms: now,
-            deadline_ms: now + lim,
-            api_session_id: api_session_id,
-            group_id: group_id,
-            group_member: group_member.clone(),
-        }
-        if !probe_begin_proto(mut p, unix_secs()) {
-            close_raw(parent_raw)
-            close_raw(ctrl_raw)
-            srv.pm.record_failure(ob.name, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe init failed\"}")
-            return false
-        }
-        if flush(mut p.to_up, parent_raw) is .Failed {
-            close_raw(parent_raw)
-            close_raw(ctrl_raw)
-            srv.pm.record_failure(ob.name, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe send failed\"}")
-            return false
-        }
-        let init_int = if p.to_up.len() > 0 {
-            std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable))
-        } else {
-            std.sys.Interest.of(.Readable)
-        }
-        if !watch(mut poll, parent_raw, TOKEN_PROBE | pid, init_int) {
-            close_raw(parent_raw)
-            close_raw(ctrl_raw)
-            srv.pm.record_failure(ob.name, now)
-            finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"poll register failed\"}")
-            return false
-        }
-        srv.probes.active.insert(pid, p)
-        return true
-    }
+    let is_tls = out_needs_tls(ob) && is_http
     let conn = try { std.sys.Net.connect_start(addr)? } catch { std.sys.IoError { .. } => {
         srv.pm.record_failure(ob.name, now)
         finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"connect failed\"}")
@@ -383,7 +422,6 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             let p = ActiveProbe {
                 id: pid,
                 fd: raw,
-                bridge_ctrl: -1,
                 ob: ob.clone(),
                 proxy_name: ob.name.clone(),
                 phase: .TcpConnect,
@@ -405,20 +443,30 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
                 api_session_id: api_session_id,
                 group_id: group_id,
                 group_member: group_member.clone(),
+                tls_key: .None,
+                tls_wants_write: false,
             }
-            if !probe_begin_proto(mut p, unix_secs()) {
-                close_raw(raw)
-                srv.pm.record_failure(ob.name, now)
-                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe init failed\"}")
-                return false
+            if is_tls {
+                if !begin_probe_tls(mut srv, mut p) {
+                    srv.pm.record_failure(ob.name, now)
+                    finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe tls init failed\"}")
+                    return false
+                }
+            } else {
+                if !probe_begin_proto(mut p, unix_secs()) {
+                    close_raw(raw)
+                    srv.pm.record_failure(ob.name, now)
+                    finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe init failed\"}")
+                    return false
+                }
+                if flush(mut p.to_up, raw) is .Failed {
+                    close_raw(raw)
+                    srv.pm.record_failure(ob.name, now)
+                    finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe send failed\"}")
+                    return false
+                }
             }
-            if flush(mut p.to_up, raw) is .Failed {
-                close_raw(raw)
-                srv.pm.record_failure(ob.name, now)
-                finish_api_probe(mut srv, mut poll, api_session_id, 503, "Service Unavailable", "{\"message\":\"probe send failed\"}")
-                return false
-            }
-            let init_int = if p.to_up.len() > 0 {
+            let init_int = if p.to_up.len() > 0 || p.tls_wants_write {
                 std.sys.Interest.of(.Readable).union(std.sys.Interest.of(.Writable))
             } else {
                 std.sys.Interest.of(.Readable)
@@ -445,7 +493,6 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             srv.probes.active.insert(pid, ActiveProbe {
                 id: pid,
                 fd: raw,
-                bridge_ctrl: -1,
                 ob: ob.clone(),
                 proxy_name: ob.name.clone(),
                 phase: .TcpConnect,
@@ -467,6 +514,8 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
                 api_session_id: api_session_id,
                 group_id: group_id,
                 group_member: group_member.clone(),
+                tls_key: .None,
+                tls_wants_write: false,
             })
             true
         },
@@ -474,7 +523,7 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
 }
 
 /// Handle a readable/writable/error event on an active probe socket.
-priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, readable: bool, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
     let held = srv.probes.active.remove(pid)
     let .Some(ap) = held else { return }
     let p = ap
@@ -482,6 +531,58 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
     if dead && !writable && !readable {
         probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "connect failed", now)
         return
+    }
+    if p.phase is .TlsHandshake {
+        let .Some(key) = p.tls_key else {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "tls state missing", now)
+            return
+        }
+        let held = std.SlotMap.remove(mut srv.tls, key)
+        p.tls_key = .None
+        let .Some(conn) = held else {
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "tls state missing", now)
+            return
+        }
+        let hs_opt = std.Option.take(mut conn.hs)
+        let .Some(hs) = hs_opt else {
+            conn.close()
+            p.fd = -1
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "tls state missing", now)
+            return
+        }
+        let drive_opt: Option<tls.io.Drive> = try { .Some(hs.drive(now)?) } catch { _ => .None }
+        let .Some(drive) = drive_opt else {
+            p.fd = -1
+            conn.close()
+            probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "tls handshake failed", now)
+            return
+        }
+        match drive {
+            .Open { stream } => {
+                p.tls_wants_write = stream.wants_write()
+                conn.close()
+                p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move stream)))
+                if !probe_begin_proto(mut p, unix_secs()) {
+                    probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "probe init failed", now)
+                    return
+                }
+                if !probe_tls_flush(mut srv, mut p) {
+                    probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "probe send failed", now)
+                    return
+                }
+                probe_sync_interest(mut poll, p)
+                srv.probes.active.insert(pid, p)
+                return
+            },
+            .Waiting { hs: next } => {
+                p.tls_wants_write = next.wants_write()
+                conn.close()
+                p.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.handshaking(move next)))
+                probe_sync_interest(mut poll, p)
+                srv.probes.active.insert(pid, p)
+                return
+            },
+        }
     }
     if p.phase is .TcpConnect {
         let f = std.os.from_raw(p.fd)
@@ -493,6 +594,16 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
         }
         if !p.is_http {
             probe_succeed(mut srv, mut poll, p, now)
+            return
+        }
+        if out_needs_tls(p.ob) {
+            if !begin_probe_tls(mut srv, mut p) {
+                srv.pm.record_failure(p.proxy_name, now)
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "probe tls init failed", now)
+                return
+            }
+            probe_sync_interest(mut poll, p)
+            srv.probes.active.insert(pid, p)
             return
         }
         if !probe_begin_proto(mut p, unix_secs()) {
@@ -508,7 +619,15 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
         return
     }
     if writable && p.to_up.len() > 0 {
-        if flush(mut p.to_up, p.fd) is .Failed {
+        let ok = if p.tls_key is .Some(_) {
+            probe_tls_flush(mut srv, mut p)
+        } else {
+            match flush(mut p.to_up, p.fd) {
+                .Failed => false,
+                _ => true,
+            }
+        }
+        if !ok {
             probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "send failed", now)
             return
         }
@@ -516,7 +635,26 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
     if readable || dead {
         let ended = false
         let failed = false
-        if p.has_ws {
+        if p.tls_key is .Some(_) {
+            let chunk = std.bytes.Bytes.with_capacity(4096)
+            let code = probe_tls_read(mut srv, mut p, mut chunk)
+            if code == 2 {
+                probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "tls recv failed", now)
+                return
+            }
+            if code == 0 {
+                if p.has_vless && !p.vless_rx.head_done {
+                    if !p.vless_rx.feed(chunk.view_of(), mut p.rx_buf) {
+                        probe_fail(mut srv, mut poll, p, 503, "Service Unavailable", "vless error", now)
+                        return
+                    }
+                } else {
+                    p.rx_buf.push_bytes(chunk.view_of())
+                }
+            } else if code == 1 {
+                ended = true
+            }
+        } else if p.has_ws {
             match recv_into(p.fd, mut p.ws_raw_in, 4096) {
                 .Ended => { ended = true },
                 .Failed => { failed = true },
@@ -729,7 +867,7 @@ priv fn on_probe_event(mut srv: Server, mut poll: std.sys.Poller, pid: u64, read
 }
 
 /// Expire timed-out probes and launch periodic background healthchecks when due.
-pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
     let now = now_ms()
     let expired: Vec<u64> = []
     for pid in srv.probes.active.keys_view() {
@@ -742,7 +880,7 @@ pub fn probe_tick(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
     for pid in expired {
         let held = srv.probes.active.remove(pid)
         if held is .Some(p) {
-            close_probe_fd(mut poll, p)
+            close_probe_fd(mut srv, mut poll, p)
             srv.pm.record_failure(p.proxy_name, now)
             if p.group_id > 0 {
                 finish_group_probe(mut srv, mut poll, p.group_id, p.group_member, 0)

@@ -27,7 +27,7 @@ runtime/library.
 | Shadowsocks AEAD-1 | EVP_BytesToKey(MD5) + HKDF-SHA1 | legacy compatibility only |
 | Trojan auth | hex(SHA-224(password)) | protocol compatibility; security comes from TLS |
 | VLESS v0 | no encryption | **plaintext unless carried inside TLS** |
-| TLS | Blood TLS 1.3 in-process for proxy outbounds (Server SlotMap), blocking DoT/DoH client, and a probe bridge child; X25519/P-256 only | early, unaudited, no hybrid PQ |
+| TLS | Blood TLS 1.3 in-process for proxy outbounds, probes and UDP-over-TCP (Server SlotMap), plus blocking DoT/DoH client; X25519/P-256 only | early, unaudited, no hybrid PQ |
 | AEAD | AES-GCM / ChaCha20-Poly1305 | standard, nonce discipline matters |
 | Random | `std.sys.Random` | treated as a CSPRNG; failures must fail closed |
 
@@ -70,7 +70,7 @@ so the group set can change without changing the proxy protocol.
 - Do not log passwords, PSKs, UUIDs used as secrets, or raw headers containing
   credentials.
 - Core dumps are disabled on startup via `prctl(PR_SET_DUMPABLE, 0)` for both
-  the main engine and `--tls-bridge` children (`src/hardening.blood`).
+  the main engine (`src/hardening.blood`).
 - Config/outbound secret fields (`api_secret`, `pass`, `uuid`) are scrubbed on
   shutdown and hot-reload (`wipe_config_secrets` / `wipe_outbound_secrets`),
   though immutable `str` backing allocations are not yet guaranteed to be
@@ -94,19 +94,15 @@ compatibility and performance costs and should be measured before enabling.
 ## Known gaps
 
 - VLESS is plaintext unless `tls: true` is configured; plaintext VLESS warns at startup.
-- Trojan CONNECT uses native TLS. Trojan/VLESS UDP-over-TCP relay still uses
-  the TLS bridge.
+- Trojan CONNECT and Trojan/VLESS UDP-over-TCP use native in-process TLS.
 - Proxy TLS handshakes and streams are linear values in a Server-level
-  `std.SlotMap`; no per-connection child process is used. TLS URL health probes
-  still spawn a short-lived bridge child (Linux `/proc/self/exe`) because the
-  probe state machine does not carry linear TLS state; that child is a same-user
-  process, not a sandbox, and exits when its control socket closes.
-- URL health probes for Trojan and VLESS-TLS run through the TLS bridge and
-  exercise the proxy protocol; bare periodic probes without a URL still only
-  perform a plain TCP connect and do not verify TLS.
-- TLS certificate pinning / skipping verification are not supported; native TLS
-  and the probe bridge verify certificates via the system trust store or an
-  explicit `ca` PEM.
+  `std.SlotMap`; no per-connection child process or socketpair is used. TLS
+  URL health probes and UDP-over-TCP relays use the same SlotMap.
+- URL health probes for Trojan and VLESS-TLS exercise the proxy protocol;
+  bare periodic probes without a URL still only perform a plain TCP connect
+  and do not verify TLS.
+- TLS certificate pinning / skipping verification are not supported; native
+  TLS verifies certificates via the system trust store or an explicit `ca` PEM.
 - DoT/DoH DNS exchanges run synchronously on the DNS path with a deadline; they
   support HTTP/1.1 POST only and use the same Blood TLS trust configuration.
 - No hybrid post-quantum group, no TLS pinning/REALITY, no mux.

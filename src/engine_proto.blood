@@ -407,7 +407,7 @@ test "relay replays staged bytes and releases handshake buffers" {
 }
 
 /// Route a parsed destination (with Fake-IP lookup, mode, rules, and proxy groups) and begin dialing.
-pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
+pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
     // Reverse-map Fake-IP destinations back to their original domain before rule evaluation
     if s.dest.ip is .Some(ip) {
         if srv.dns.fake_ip.lookup(ip) is .Some(real_host) {
@@ -463,7 +463,7 @@ pub fn route_and_connect(mut srv: Server, mut poll: std.sys.Poller, mut s: Sessi
 }
 
 /// Parse as much of the inbound handshake as the buffer allows.
-pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
+pub fn drive_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
     loop {
         match s.phase {
             .Greeting => {

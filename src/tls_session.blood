@@ -37,7 +37,7 @@ pub fn out_needs_tls(out: Outbound) -> bool {
     out.kind is .Trojan || (out.kind is .Vless && out.tls)
 }
 
-priv fn tls_client_config(out: Outbound) -> Option<tls.ClientConfig> needs { std.sys.Fs, std.sys.TlsRoots } {
+pub fn tls_client_config(out: Outbound) -> Option<tls.ClientConfig> needs { std.sys.Fs, std.sys.TlsRoots } {
     let roots: Option<tls.TrustStore> = if out.ca.len() > 0 {
         let pem_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(out.ca)?) } catch { _ => .None }
         let .Some(pem) = pem_opt else { return .None }
