@@ -217,6 +217,9 @@ pub fn validate(cfg: Config) -> () fails { ConfigError } {
         if kind == "trojan" && net == "ws" {
             fail ConfigError { msg: "outbound ${ob.name}: trojan over websocket is not supported" }
         }
+        if kind == "vless" && ob.tls && net == "ws" {
+            fail ConfigError { msg: "outbound ${ob.name}: vless over TLS with websocket is not supported" }
+        }
     }
     if !names.contains("direct") { names.insert("direct") }
     if !names.contains("reject") { names.insert("reject") }

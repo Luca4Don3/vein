@@ -35,6 +35,7 @@ pub fn InKind.name(k: InKind) -> str {
     HttpRequest
     TproxySniff
     Connecting
+    UpTls
     UpWs
     UpSocksHello
     UpSocksAuth
@@ -98,6 +99,8 @@ pub struct Session {
     pub ss: SsStream,
     pub has_vless: bool,
     pub has_trojan: bool,
+    pub tls_key: Option<std.SlotMap.Key<TlsConn>>,
+    pub tls_wants_write: bool,
     pub vless_rx: VlessRx,
     pub has_ws: bool,
     pub ws_key: str,
@@ -146,7 +149,6 @@ pub struct Session {
     pub connect_deadline: u64,
     pub sniff_deadline: u64,
     pub last_ms: u64,
-    pub bridge_ctrl: i32,
 }
 
 pub struct Server {
@@ -163,6 +165,7 @@ pub struct Server {
     pub resolve_cache: ResolveCache,
     pub raw_geo: Map<str, Vec<Cidr>>,
     pub rule_provider_due: Map<str, u64>,
+    pub tls: std.SlotMap<TlsConn>,
     pub proxy_provider_due: Map<str, u64>,
     pub next_id: u64,
     pub stats: Stats,
@@ -204,6 +207,8 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         ss: SsStream.empty(),
         has_vless: false,
         has_trojan: false,
+        tls_key: .None,
+        tls_wants_write: false,
         vless_rx: VlessRx.new(),
         has_ws: false,
         ws_key: "",
@@ -252,7 +257,6 @@ pub fn Session.new(id: u64, client: i32, kind: InKind, user: str, pass: str) -> 
         connect_deadline: 0,
         sniff_deadline: 0,
         last_ms: 0,
-        bridge_ctrl: -1,
     }
 }
 
@@ -371,6 +375,7 @@ pub fn start(move cfg: Config, move tables: ExternalTables, mut poll: std.sys.Po
         resolve_cache: ResolveCache.new_random(60_000, 2048),
         raw_geo: raw_geo,
         rule_provider_due: provider_due,
+        tls: std.SlotMap.new(),
         proxy_provider_due: proxy_due,
         next_id: 1,
         stats: new_stats(),
@@ -388,7 +393,7 @@ priv fn client_interest(s: Session, cap: u64) -> std.sys.Interest {
         if s.client_eof { false } else {
             if s.phase is .Relay {
                 s.to_up.len() < cap
-            } else if s.phase is .Connecting | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+            } else if s.phase is .Connecting | .UpTls | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
                 s.pending.len() < cap
             } else if s.phase is .ApiRead {
                 s.inbuf.len() < API_BODY_MAX
@@ -406,6 +411,17 @@ priv fn client_interest(s: Session, cap: u64) -> std.sys.Interest {
 priv fn upstream_interest(s: Session, cap: u64) -> std.sys.Interest {
     if s.upstream < 0 || s.upstream_eof {
         return std.sys.Interest.empty()
+    }
+    if s.phase is .UpTls {
+        let empty = std.sys.Interest.empty()
+        let with_r = if s.tls_wants_write { empty } else { empty.union(std.sys.Interest.of(.Readable)) }
+        return if s.tls_wants_write { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
+    }
+    if s.tls_key is .Some(_) {
+        let empty = std.sys.Interest.empty()
+        let with_r = if s.to_client.len() < cap { empty.union(std.sys.Interest.of(.Readable)) } else { empty }
+        let writable = s.to_up.len() > 0 || s.tls_wants_write
+        return if writable { with_r.union(std.sys.Interest.of(.Writable)) } else { with_r }
     }
     let readable = if s.phase is .Relay | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
         s.to_client.len() < cap
@@ -445,17 +461,14 @@ pub fn sync_interest(mut poll: std.sys.Poller, mut s: Session, cap: u64) needs {
     }
 }
 
-pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll, std.sys.Net } {
+pub fn close_fds(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll, std.sys.Net } {
     if s.has_ss { s.ss.wipe() }
     if s.client_reg { unwatch(mut poll, s.client) }
     close_raw(s.client)
+    if s.upstream >= 0 && s.upstream_reg { unwatch(mut poll, s.upstream) }
+    close_tls_state(mut srv, mut s)
     if s.upstream >= 0 {
-        if s.upstream_reg { unwatch(mut poll, s.upstream) }
         close_raw(s.upstream)
-    }
-    if s.bridge_ctrl >= 0 {
-        close_raw(s.bridge_ctrl)
-        s.bridge_ctrl = -1
     }
     if s.udp_client_fd >= 0 {
         unwatch(mut poll, s.udp_client_fd)
@@ -492,7 +505,7 @@ pub fn close_fds(mut poll: std.sys.Poller, mut s: Session) needs { std.sys.Poll,
 pub fn close_session(mut srv: Server, mut poll: std.sys.Poller, id: u64) needs { std.sys.Poll, std.sys.Net } {
     let held = srv.sessions.remove(id)
     if held is .Some(s) {
-        close_fds(mut poll, mut s)
+        close_fds(mut srv, mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }
@@ -562,7 +575,7 @@ priv fn finish_tcp_dns(mut srv: Server, mut poll: std.sys.Poller, tcp_session_id
         sync_interest(mut poll, mut s, srv.buffer)
         srv.sessions.insert(tcp_session_id, s)
     } else {
-        close_fds(mut poll, mut s)
+        close_fds(mut srv, mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }
@@ -592,6 +605,15 @@ pub fn shutdown_server(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
     }
     wipe_outbound_secrets(mut srv.outbounds)
     wipe_config_secrets(mut srv.cfg)
+}
+
+/// Consume a Server at process exit and close any TLS state still in the SlotMap.
+pub fn close_server(move srv: Server) needs { std.sys.Net } {
+    let Server { tls, .. } = move srv
+    let vals = std.SlotMap.into_values(move tls)
+    for c in move vals {
+        c.close()
+    }
 }
 
 pub fn run(mut srv: Server, mut poll: std.sys.Poller, move sigs: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.sys.Signals, std.os.Libc } {
@@ -693,7 +715,7 @@ priv fn handle_session(mut srv: Server, mut poll: std.sys.Poller, raw: u64, read
         sync_interest(mut poll, mut s, srv.buffer)
         srv.sessions.insert(id, s)
     } else {
-        close_fds(mut poll, mut s)
+        close_fds(mut srv, mut poll, mut s)
         if srv.stats.active > 0 { srv.stats.active -= 1 }
     }
 }
@@ -707,6 +729,7 @@ pub fn Phase.name(p: Phase) -> str {
         .TproxySniff => "sniff",
         .Connecting => "connecting",
         .UpWs => "up_ws",
+        .UpTls => "up_tls",
         .UpSocksHello => "up_socks_hello",
         .UpSocksAuth => "up_socks_auth",
         .UpSocksRequest => "up_socks_req",

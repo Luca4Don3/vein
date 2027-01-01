@@ -27,8 +27,9 @@ private free functions.
 - `src/engine*.blood` event loop, sessions and protocol state machines.
 - `src/{http,socks5,dns_*,sniff,ws}.blood` wire codecs.
 - `src/{ss,vless,trojan,udp_relay,groups,probe}.blood` outbounds/codecs, UDP relay, groups, health probes.
-- `src/tls_bridge.blood`, `src/tls_worker.blood` TLS bridge child (`vein --tls-bridge`, with ALPN) and in-process `PoolTasks` TLS worker pool over `Channel` + `unix_pair`.
-- `src/{rule_refresh,provider_refresh,parallel_fetch}.blood` periodic & `PoolTasks`-parallel remote rule/proxy-provider refresh.
+- `src/tls_session.blood` in-process linear TLS state in a Server `SlotMap` and relay helpers.
+- `src/tls_bridge.blood`, `src/tls_worker.blood` TLS bridge child (`vein --tls-bridge`, ALPN) for probes/UDP-over-TCP and the in-process PoolTasks worker pool.
+- `src/{rule_refresh,provider_refresh,parallel_fetch}.blood` periodic & PoolTasks-parallel remote rule/proxy-provider refresh.
 - `src/{dns_secure,dns_async}.blood` DoT/DoH (POST & RFC 8484 GET, per-rule CA), static `hosts` fast path, and `with_timeout` bounded DNS resolver.
 - `src/{api,logger,yaml}.blood` controller/logging/Mihomo YAML support.
 - `src/tui.blood` terminal-only controller client (`vein --tui`; no GUI).

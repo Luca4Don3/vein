@@ -27,7 +27,7 @@ runtime/library.
 | Shadowsocks AEAD-1 | EVP_BytesToKey(MD5) + HKDF-SHA1 | legacy compatibility only |
 | Trojan auth | hex(SHA-224(password)) | protocol compatibility; security comes from TLS |
 | VLESS v0 | no encryption | **plaintext unless carried inside TLS** |
-| TLS | Blood TLS 1.3 via per-connection bridge child (proxy outbounds) or blocking DoT/DoH DNS client, X25519/P-256 only | early, unaudited, no hybrid PQ |
+| TLS | Blood TLS 1.3 in-process for proxy outbounds (Server SlotMap), blocking DoT/DoH client, and a probe bridge child; X25519/P-256 only | early, unaudited, no hybrid PQ |
 | AEAD | AES-GCM / ChaCha20-Poly1305 | standard, nonce discipline matters |
 | Random | `std.sys.Random` | treated as a CSPRNG; failures must fail closed |
 
@@ -94,17 +94,19 @@ compatibility and performance costs and should be measured before enabling.
 ## Known gaps
 
 - VLESS is plaintext unless `tls: true` is configured; plaintext VLESS warns at startup.
-- Trojan is TCP-only and uses the TLS bridge; UDP is not supported.
-- The TLS bridge spawns one child process per outbound TLS connection (Linux
-  `/proc/self/exe`) and exchanges plaintext over a Unix socketpair. This works
-  around Blood 0.0.24's linear TLS types not fitting in `Map<u64, Session>`,
-  but adds process startup cost and a same-user child process; it is not a
-  sandbox. The child exits when its control socket closes.
+- Trojan CONNECT uses native TLS. Trojan/VLESS UDP-over-TCP relay still uses
+  the TLS bridge.
+- Proxy TLS handshakes and streams are linear values in a Server-level
+  `std.SlotMap`; no per-connection child process is used. TLS URL health probes
+  still spawn a short-lived bridge child (Linux `/proc/self/exe`) because the
+  probe state machine does not carry linear TLS state; that child is a same-user
+  process, not a sandbox, and exits when its control socket closes.
 - URL health probes for Trojan and VLESS-TLS run through the TLS bridge and
   exercise the proxy protocol; bare periodic probes without a URL still only
   perform a plain TCP connect and do not verify TLS.
-- TLS certificate pinning / skipping verification are not supported; the bridge
-  verifies certificates via the system trust store or an explicit `ca` PEM.
+- TLS certificate pinning / skipping verification are not supported; native TLS
+  and the probe bridge verify certificates via the system trust store or an
+  explicit `ca` PEM.
 - DoT/DoH DNS exchanges run synchronously on the DNS path with a deadline; they
   support HTTP/1.1 POST only and use the same Blood TLS trust configuration.
 - No hybrid post-quantum group, no TLS pinning/REALITY, no mux.

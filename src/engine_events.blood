@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 namespace vein
 
-pub fn flush_up(mut s: Session, mut stats: Stats) -> bool needs { std.sys.Net } {
+pub fn flush_up(mut srv: Server, mut s: Session) -> bool needs { std.sys.Net } {
+    if s.tls_key is .Some(_) {
+        return tls_flush_up(mut srv, mut s)
+    }
     if s.upstream < 0 { return true }
     match flush(mut s.to_up, s.upstream) {
         .Failed => false,
         .Moved(n) => {
-            stats.up_bytes += n
+            srv.stats.up_bytes += n
             s.up_bytes += n
             true
         },
@@ -140,9 +143,9 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
                     }
                 }
             }
-            if !flush_up(mut s, mut srv.stats) { return false }
-            if s.client_eof && s.to_up.len() == 0 { shutdown_write_raw(s.upstream) }
-        } else if s.phase is .Connecting | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
+            if !flush_up(mut srv, mut s) { return false }
+            if s.client_eof && s.to_up.len() == 0 && s.tls_key is .None { shutdown_write_raw(s.upstream) }
+        } else if s.phase is .Connecting | .UpTls | .UpWs | .UpSocksHello | .UpSocksAuth | .UpSocksRequest | .UpHttp {
             if s.pending.len() < srv.buffer {
                 match recv_into(s.client, mut s.pending, RELAY_READ) {
                     .Ended => s.client_eof = true,
@@ -191,9 +194,12 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, rea
     true
 }
 
-priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, readable: bool, writable: bool, dead: bool) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
     if readable || writable { s.last_ms = now_ms() }
     let drain = dead && !writable
+    if s.phase is .UpTls {
+        return drive_tls_handshake(mut srv, mut poll, mut s)
+    }
     if s.phase is .Connecting {
         let f = std.os.from_raw(s.upstream)
         let ready = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
@@ -203,10 +209,27 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
             srv.stats.failed += 1
             return fail_upstream(mut poll, mut s, 503)
         }
+        if s.out is .Some(ob) && out_needs_tls(ob) {
+            if !begin_tls_handshake(mut srv, mut s) {
+                srv.stats.failed += 1
+                return fail_session(mut poll, mut s, 502)
+            }
+            return true
+        }
         return upstream_connected(mut srv, mut poll, mut s)
     }
+    if s.tls_key is .Some(_) && s.phase is .Relay {
+        if writable && s.to_up.len() > 0 {
+            if !flush_up(mut srv, mut s) { return fail_upstream(mut poll, mut s, 502) }
+        }
+        if (readable || drain) && !s.upstream_eof {
+            if !tls_read_to_client(mut srv, mut s) { return fail_upstream(mut poll, mut s, 502) }
+        }
+        if s.upstream_eof && s.to_client.len() == 0 { return false }
+        return true
+    }
     if writable && s.to_up.len() > 0 {
-        if !flush_up(mut s, mut srv.stats) { return fail_upstream(mut poll, mut s, 502) }
+        if !flush_up(mut srv, mut s) { return fail_upstream(mut poll, mut s, 502) }
     }
     if (readable || drain) && !s.upstream_eof {
         if s.phase is .Relay {
@@ -226,7 +249,7 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
                     let step = ws_decode_server_stream(mut s.ws_raw_in, mut decoded, mut pong)
                     if pong.len() > 0 {
                         s.to_up.push_bytes(pong.view_of())
-                        let _ = flush_up(mut s, mut srv.stats)
+                        let _ = flush_up(mut srv, mut s)
                     }
                     if step is .Invalid { return false }
                     if decoded.len() > 0 {
@@ -315,7 +338,7 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
                 let step = ws_decode_server_stream(mut s.ws_raw_in, mut s.hs_in, mut pong)
                 if pong.len() > 0 {
                     s.to_up.push_bytes(pong.view_of())
-                    let _ = flush_up(mut s, mut srv.stats)
+                    let _ = flush_up(mut srv, mut s)
                 }
                 if step is .Closed | .Invalid { return fail_upstream(mut poll, mut s, 502) }
             } else {
@@ -334,7 +357,7 @@ priv fn on_upstream(mut srv: Server, mut poll: std.sys.Poller, mut s: Session, r
 }
 
 /// Close idle sessions and fail connections that never completed.
-pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc } {
     let now = now_ms()
     let ids: Vec<u64> = []
     for k in srv.sessions.keys_view() { ids.push(k) }
@@ -357,7 +380,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
         let .Some(sess) = held else { continue }
         let s = sess
         if action == 1 {
-            close_fds(mut poll, mut s)
+            close_fds(mut srv, mut poll, mut s)
             if srv.stats.active > 0 { srv.stats.active -= 1 }
         } else if action == 2 {
             if s.out is .Some(ob) { srv.pm.record_failure(ob.name, now) }
@@ -367,7 +390,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
                 sync_interest(mut poll, mut s, srv.buffer)
                 srv.sessions.insert(id, s)
             } else {
-                close_fds(mut poll, mut s)
+                close_fds(mut srv, mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
             }
         } else {
@@ -376,7 +399,7 @@ pub fn expire_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sy
                 sync_interest(mut poll, mut s, srv.buffer)
                 srv.sessions.insert(id, s)
             } else {
-                close_fds(mut poll, mut s)
+                close_fds(mut srv, mut poll, mut s)
                 if srv.stats.active > 0 { srv.stats.active -= 1 }
             }
         }

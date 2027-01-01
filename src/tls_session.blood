@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+namespace vein
+
+/// Linear TLS state kept outside Session because Session lives in a Map.
+pub struct TlsConn {
+    pub hs: Option<tls.io.Handshake>
+    pub stream: Option<tls.io.Stream>
+}
+
+pub fn TlsConn.handshaking(move hs: tls.io.Handshake) -> TlsConn {
+    TlsConn { hs: .Some(hs), stream: .None }
+}
+
+pub fn TlsConn.open(move stream: tls.io.Stream) -> TlsConn {
+    TlsConn { hs: .None, stream: .Some(stream) }
+}
+
+pub fn TlsConn.close(move c: TlsConn) needs { std.sys.Net } {
+    let TlsConn { hs, stream } = move c
+    match hs {
+        .Some(h) => h.close(),
+        .None => (),
+    }
+    match stream {
+        .Some(s) => {
+            match s.shutdown_write() {
+                .Done => (),
+                .Pending { closing } => closing.close(),
+                .Failed { error: _ } => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn out_needs_tls(out: Outbound) -> bool {
+    out.kind is .Trojan || (out.kind is .Vless && out.tls)
+}
+
+priv fn tls_client_config(out: Outbound) -> Option<tls.ClientConfig> needs { std.sys.Fs, std.sys.TlsRoots } {
+    let roots: Option<tls.TrustStore> = if out.ca.len() > 0 {
+        let pem_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(out.ca)?) } catch { _ => .None }
+        let .Some(pem) = pem_opt else { return .None }
+        try { .Some(tls.TrustStore.from_pem(pem.view_of())?) } catch { _ => .None }
+    } else {
+        try { .Some(tls.TrustStore.system()?) } catch { _ => .None }
+    }
+    let .Some(store) = roots else { return .None }
+    let sni = if out.sni.len() > 0 { out.sni.clone() } else { out.server.clone() }
+    let name = if parse_ip(sni) is .Some(ip) {
+        match ip {
+            .V4(v4) => tls.ServerName.Ip4 { addr: v4.bits() },
+            .V6(v6) => {
+                let oct = v6.octets()
+                tls.ServerName.Ip6 { hi: std.bytes.load_u64_be(oct, 0), lo: std.bytes.load_u64_be(oct, 8) }
+            },
+        }
+    } else {
+        tls.ServerName.Dns { name: ascii_lower(sni) }
+    }
+    .Some(tls.ClientConfig { server_name: name, roots: store, alpn: out.alpn.clone() })
+}
+
+/// Build the TLS client handshake over the already-connected upstream fd.
+pub fn begin_tls_handshake(mut srv: Server, mut s: Session) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if s.upstream < 0 {
+        return false
+    }
+    let .Some(out) = s.out else {
+        close_raw(s.upstream)
+        s.upstream = -1
+        return false
+    }
+    let cfg_opt = tls_client_config(out)
+    let .Some(cfg) = cfg_opt else {
+        close_raw(s.upstream)
+        s.upstream = -1
+        return false
+    }
+    let seed_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { _ => .None }
+    let .Some(raw_seed) = seed_opt else {
+        close_raw(s.upstream)
+        s.upstream = -1
+        return false
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = raw_seed[i] }
+    let timeout = srv.cfg.timeouts.connect_ms
+    let hs = tls.io.Handshake.client(cfg, std.os.from_raw(s.upstream), seed, std.sys.Clock.wall(), now_ms(), timeout)
+    let key = std.SlotMap.insert(mut srv.tls, TlsConn.handshaking(move hs))
+    s.tls_key = .Some(key)
+    s.tls_wants_write = true
+    s.phase = .UpTls
+    s.connect_deadline = now_ms() + timeout
+    true
+}
+
+/// Drive one TLS handshake event. Returns whether to keep the session.
+pub fn drive_tls_handshake(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(key) = s.tls_key else { return fail_session(mut poll, mut s, 502) }
+    let held = std.SlotMap.remove(mut srv.tls, key)
+    s.tls_key = .None
+    let .Some(conn) = held else { return fail_session(mut poll, mut s, 502) }
+    let hs_opt = std.Option.take(mut conn.hs)
+    let .Some(hs) = hs_opt else {
+        conn.close()
+        return fail_session(mut poll, mut s, 502)
+    }
+    let drive_opt: Option<tls.io.Drive> = try { .Some(hs.drive(now_ms())?) } catch { _ => .None }
+    let .Some(drive) = drive_opt else {
+        s.upstream = -1
+        conn.close()
+        return fail_session(mut poll, mut s, 502)
+    }
+    match drive {
+        .Open { stream } => {
+            s.tls_wants_write = stream.wants_write()
+            conn.close()
+            s.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move stream)))
+            upstream_connected(mut srv, mut poll, mut s)
+        },
+        .Waiting { hs: next } => {
+            s.tls_wants_write = next.wants_write()
+            conn.close()
+            s.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.handshaking(move next)))
+            true
+        },
+    }
+}
+
+/// Write s.to_up through the TLS stream and update counters/backpressure flags.
+pub fn tls_flush_up(mut srv: Server, mut s: Session) -> bool needs { std.sys.Net } {
+    let .Some(key) = s.tls_key else { return false }
+    let held = std.SlotMap.remove(mut srv.tls, key)
+    s.tls_key = .None
+    let .Some(conn) = held else { return false }
+    let stream_opt = std.Option.take(mut conn.stream)
+    let .Some(stream0) = stream_opt else {
+        conn.close()
+        return false
+    }
+    let stream = stream0
+    let failed = false
+    while s.to_up.len() > 0 && !failed {
+        let (next, flow) = stream.write(s.to_up.view_of())
+        stream = next
+        match flow {
+            .Moved { n } => {
+                s.to_up.consume(n)
+                srv.stats.up_bytes += n
+                s.up_bytes += n
+            },
+            .Blocked => {
+                let flushed = stream.flush()
+                if flushed is .Failed { failed = true } else { break }
+            },
+            _ => { failed = true },
+        }
+    }
+    if !failed {
+        match stream.flush() {
+            .Failed { error: _ } => { failed = true },
+            _ => (),
+        }
+    }
+    if failed {
+        stream.close()
+        conn.close()
+        s.upstream = -1
+        return false
+    }
+    s.tls_wants_write = stream.wants_write()
+    conn.close()
+    s.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move stream)))
+    true
+}
+
+/// Read plaintext from the TLS stream into the client/protocol receiver.
+pub fn tls_read_to_client(mut srv: Server, mut s: Session) -> bool needs { std.sys.Net } {
+    let .Some(key) = s.tls_key else { return false }
+    let held = std.SlotMap.remove(mut srv.tls, key)
+    s.tls_key = .None
+    let .Some(conn) = held else { return false }
+    let stream_opt = std.Option.take(mut conn.stream)
+    let .Some(stream0) = stream_opt else {
+        conn.close()
+        return false
+    }
+    let stream = stream0
+    let plain = std.bytes.Bytes.with_capacity(16384)
+    let ended = false
+    let failed = false
+    while !ended && !failed && s.to_client.len() < srv.buffer {
+        let (next, flow) = stream.read(mut plain)
+        stream = next
+        match flow {
+            .Moved { n: _ } => {
+                let before = s.to_client.len()
+                if s.has_vless && !s.vless_rx.head_done {
+                    if !s.vless_rx.feed(plain.view_of(), mut s.to_client) {
+                        failed = true
+                        break
+                    }
+                } else {
+                    s.to_client.push_bytes(plain.view_of())
+                }
+                plain.clear()
+                let got = if s.to_client.len() >= before { s.to_client.len() - before } else { 0 }
+                srv.stats.down_bytes += got
+                s.down_bytes += got
+            },
+            .Blocked => break,
+            .Ended => {
+                ended = true
+                s.upstream_eof = true
+                s.close_after_flush = true
+            },
+            .Failed { error: _ } => { failed = true },
+        }
+    }
+    if failed {
+        stream.close()
+        conn.close()
+        s.upstream = -1
+        return false
+    }
+    s.tls_wants_write = stream.wants_write()
+    conn.close()
+    s.tls_key = .Some(std.SlotMap.insert(mut srv.tls, TlsConn.open(move stream)))
+    true
+}
+
+/// Close and consume any TLS state attached to this session.
+pub fn close_tls_state(mut srv: Server, mut s: Session) needs { std.sys.Net } {
+    if s.tls_key is .Some(_) {
+        let key = s.tls_key
+        s.tls_key = .None
+        if key is .Some(k) {
+            let held = std.SlotMap.remove(mut srv.tls, k)
+            match held {
+                .Some(c) => c.close(),
+                .None => (),
+            }
+        }
+        s.upstream = -1
+    }
+    s.tls_wants_write = false
+}
