@@ -99,7 +99,9 @@ stack over HTTPS.
     (live config hot-reload), `GET /proxies`, `GET/PUT /proxies/:name`,
     `GET /proxies/:name/delay`, `GET /group`, `GET /group/:name/delay`,
     `GET /rules`,
-    `GET /providers/proxies`, `GET /providers/rules`,
+    `GET /providers/proxies`, `GET /providers/proxies/:name`,
+    `GET /providers/proxies/:name/healthcheck`,
+    `GET /providers/rules`, `GET /providers/rules/:name`,
     `GET/DELETE /connections` (RFC3339 `start` plus numeric `start_ms`),
     `DELETE /connections/:id`,
     `GET /traffic`, `GET /memory`, `GET /dns/query`, `POST /cache/dns/flush`,
@@ -115,6 +117,9 @@ stack over HTTPS.
     delay history ring. `GET /group/:name/delay` starts probes for every
     member and returns one `{member: delay_ms}` object when all finish
     (failed members report `0`).
+    `GET /providers/proxies/:name/healthcheck` starts the same probes for
+    every member of a proxy provider, returns `204`, and records each
+    member's delay for the provider listing.
   - Per-session idle timeout, connect timeout, non-blocking relay, backpressure
     and half-close handling; 1 MiB transfers verified byte-for-byte.
 
@@ -156,12 +161,14 @@ attach a second process to its controller:
 ./vein --tui 127.0.0.1:9090 [API_SECRET]
 ```
 
-Tabs: `1` Overview, `2` Proxies, `3` Connections, `4` Rules, `5` Logs.
-Keys: `Tab`/number switches tabs, `j`/`k` moves, `Enter` advances a selected
-proxy group to its next member, `d`/`D` closes one/all connections, `m`
-cycles rule/global/direct, `r` refreshes and `q` quits. It polls the existing
-REST controller about once per second and uses raw terminal mode through
-`std.sys.Tty`.
+Tabs: `1` Overview, `2` Proxies, `3` Connections, `4` Rules, `5` Logs,
+`6` Providers. Keys: `Tab`/number switches tabs, `j`/`k` moves, `Enter`
+advances a selected proxy group to its next member or refreshes a selected
+provider, `t` probes the selected proxy, `h` runs a health check for the
+selected proxy provider, `u` refreshes a provider, `d`/`D` closes one/all
+connections, `m` cycles rule/global/direct, `r` refreshes and `q` quits.
+It polls the existing REST controller about once per second and uses raw
+terminal mode through `std.sys.Tty`.
 
 For scripted checks or a terminal without raw mode, dump one frame instead:
 
@@ -260,7 +267,9 @@ synchronous, so a slow remote server can briefly delay other traffic.
 `proxy_providers` supports local `file` entries (`path`) and remote `http` /
 `https` URLs (`url`, optional `ca` for a private CA) and exposes them at
 `GET /providers/proxies` (including parsed `subscription-userinfo` headers as
-`subscriptionInfo` when returned by the remote server) with manual refresh on
+`subscriptionInfo` when returned by the remote server and each member's last
+`delay`), with `GET /providers/proxies/:name` for one provider and
+`GET /providers/rules/:name` for one rule provider. Manual refresh uses
 `PUT /providers/proxies/:name` (and `PUT /providers/rules/:name` for rule
 providers). A group can pull a provider's proxies with `use: [provider-name]`;
 explicit `proxies` and provider members are merged.
@@ -272,8 +281,12 @@ reload path with the current config file, so it rebuilds outbounds, groups,
 rules and DNS tables while keeping the previous config if loading or fetching
 fails; rule-provider due times are preserved. Fetches are synchronous, so a
 slow remote provider can delay startup or briefly pause the event loop.
-Provider health checks remain future work.
 
+`GET /providers/proxies/:name/healthcheck` starts asynchronous delay probes
+for every member of a proxy provider and returns `204` immediately. It
+accepts the same `url` and `timeout` query parameters as group delay; without
+`url` it performs bare TCP connect probes. Results update the delay history
+used by the provider listing and by `GET /proxies/:name`.
 ### Rule semantics
 
 Rules are ordered; the first match selects the outbound. Domain values are

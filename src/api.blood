@@ -430,54 +430,69 @@ priv fn group_list_json(srv: Server) -> str {
     out.into_str_lossy()
 }
 
+priv fn proxy_provider_vehicle(srv: Server, pname: str) -> str {
+    if find_proxy_provider_cfg(srv.cfg, pname) is .Some(pcfg) {
+        let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { pcfg.kind.trim() })
+        if kind == "http" || kind == "https" { return "HTTP" }
+    }
+    "File"
+}
+
+priv fn push_proxy_provider_object(srv: Server, mut out: std.bytes.Bytes, pname: str, members: Vec<str>) {
+    out.push_str("{\"name\":")
+    json_escape(mut out, pname)
+    out.push_str(",\"type\":\"Proxy\",\"vehicleType\":")
+    json_escape(mut out, proxy_provider_vehicle(srv, pname))
+    if srv.cfg.proxy_provider_subinfo.get_cloned(pname) is .Some(si) {
+        out.push_str(",\"subscriptionInfo\":{\"Upload\":")
+        out.push_u64(si.upload)
+        out.push_str(",\"Download\":")
+        out.push_u64(si.download)
+        out.push_str(",\"Total\":")
+        out.push_u64(si.total)
+        out.push_str(",\"Expire\":")
+        out.push_u64(si.expire)
+        out.push_byte('}')
+    }
+    out.push_str(",\"proxies\":[")
+    let first = true
+    for mname in members {
+        if find_outbound(srv.outbounds, mname) is .Some(ob) {
+            if !first { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            json_escape(mut out, ob.name)
+            out.push_str(",\"type\":")
+            json_escape(mut out, ob.kind.mihomo_type())
+            out.push_str(",\"delay\":")
+            out.push_u64(srv.pm.delay_of(ob.name))
+            out.push_byte('}')
+            first = false
+        }
+    }
+    out.push_str("]}")
+}
+
 priv fn providers_proxies_json(srv: Server) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"providers\":{")
     let first = true
     for pname in srv.cfg.proxy_provider_members.keys_view() {
-        if srv.cfg.proxy_provider_members.get_view(pname) is .Some(members) {
-            if !first { out.push_byte(',') }
-            json_escape(mut out, pname)
-            out.push_str(":{\"name\":")
-            json_escape(mut out, pname)
-            let vehicle = if find_proxy_provider_cfg(srv.cfg, pname) is .Some(pcfg) {
-                let kind = ascii_lower(if pcfg.type.trim().len() > 0 { pcfg.type.trim() } else { pcfg.kind.trim() })
-                if kind == "http" || kind == "https" { "HTTP" } else { "File" }
-            } else {
-                "File"
-            }
-            out.push_str(",\"type\":\"Proxy\",\"vehicleType\":")
-            json_escape(mut out, vehicle)
-            if srv.cfg.proxy_provider_subinfo.get_cloned(pname) is .Some(si) {
-                out.push_str(",\"subscriptionInfo\":{\"Upload\":")
-                out.push_u64(si.upload)
-                out.push_str(",\"Download\":")
-                out.push_u64(si.download)
-                out.push_str(",\"Total\":")
-                out.push_u64(si.total)
-                out.push_str(",\"Expire\":")
-                out.push_u64(si.expire)
-                out.push_byte('}')
-            }
-            out.push_str(",\"proxies\":[")
-            let pfirst = true
-            for mname in members {
-                if find_outbound(srv.outbounds, mname) is .Some(ob) {
-                    if !pfirst { out.push_byte(',') }
-                    out.push_str("{\"name\":")
-                    json_escape(mut out, ob.name)
-                    out.push_str(",\"type\":")
-                    json_escape(mut out, ob.kind.mihomo_type())
-                    out.push_byte('}')
-                    pfirst = false
-                }
-            }
-            out.push_str("]}")
-            first = false
-        }
+        if !first { out.push_byte(',') }
+        json_escape(mut out, pname)
+        out.push_byte(':')
+        let members: Vec<str> = srv.cfg.proxy_provider_members.get_cloned(pname) ?? []
+        push_proxy_provider_object(srv, mut out, pname, members)
+        first = false
     }
     out.push_str("}}")
     out.into_str_lossy()
+}
+
+priv fn proxy_provider_json(srv: Server, pname: str) -> Option<str> {
+    let .Some(members) = srv.cfg.proxy_provider_members.get_cloned(pname) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_proxy_provider_object(srv, mut out, pname, members)
+    .Some(out.into_str_lossy())
 }
 
 priv fn find_proxy_provider_cfg(cfg: Config, target: str) -> Option<ProxyProviderCfg> {
@@ -500,6 +515,52 @@ priv fn find_rule_provider_cfg(cfg: Config, target: str) -> Option<RuleProviderC
     .None
 }
 
+priv fn find_proxy_provider_key(srv: Server, target: str) -> Option<str> {
+    let want = ascii_lower(target)
+    for k in srv.cfg.proxy_provider_members.keys_view() {
+        if ascii_lower(k) == want {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_rule_provider_key(srv: Server, target: str) -> Option<str> {
+    let want = ascii_lower(target)
+    for k in srv.rules.providers.keys_view() {
+        if ascii_lower(k) == want {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn rule_provider_object_json(srv: Server, name: str, behavior: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"name\":")
+    json_escape(mut out, name)
+    let kind = if srv.cfg.rule_providers.get_view(name) is .Some(cfgp) { ascii_lower(cfgp.type.trim()) } else { "file" }
+    let vehicle = if kind == "http" || kind == "https" { "HTTP" } else { "File" }
+    out.push_str(",\"type\":\"Rule\",\"vehicleType\":")
+    json_escape(mut out, vehicle)
+    out.push_str(",\"behavior\":")
+    json_escape(mut out, behavior)
+    out.push_str(",\"ruleCount\":")
+    out.push_u64(count)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn rule_provider_count(p: RuleProviderData) -> u64 {
+    if p.behavior == "domain" {
+        p.domain_trie.count + p.domains.len()
+    } else if p.behavior == "ipcidr" {
+        p.ip_set.v4.len() + p.ip_set.v6.len()
+    } else {
+        p.rules.len()
+    }
+}
+
 priv fn providers_rules_json(srv: Server) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"providers\":{")
@@ -508,24 +569,8 @@ priv fn providers_rules_json(srv: Server) -> str {
         if srv.rules.providers.get_view(name) is .Some(p) {
             if !first { out.push_byte(',') }
             json_escape(mut out, name)
-            out.push_str(":{\"name\":")
-            json_escape(mut out, name)
-            let kind = if srv.cfg.rule_providers.get_view(name) is .Some(cfgp) { ascii_lower(cfgp.type.trim()) } else { "file" }
-            let vehicle = if kind == "http" || kind == "https" { "HTTP" } else { "File" }
-            out.push_str(",\"type\":\"Rule\",\"vehicleType\":")
-            json_escape(mut out, vehicle)
-            out.push_str(",\"behavior\":")
-            json_escape(mut out, p.behavior)
-            let count = if p.behavior == "domain" {
-                p.domain_trie.count + p.domains.len()
-            } else if p.behavior == "ipcidr" {
-                p.ip_set.v4.len() + p.ip_set.v6.len()
-            } else {
-                p.rules.len()
-            }
-            out.push_str(",\"ruleCount\":")
-            out.push_u64(count)
-            out.push_byte('}')
+            out.push_byte(':')
+            out.push_str(rule_provider_object_json(srv, name, p.behavior, rule_provider_count(p)))
             first = false
         }
     }
@@ -828,18 +873,7 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
         if url.len() > 0 && parse_probe_http_url(url) is .None {
             return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid probe url\"}")
         }
-        let gid = srv.probes.next_group
-        srv.probes.next_group += 1
-        srv.group_delays.insert(gid, GroupDelay { api_session_id: s.id, remaining: members.len(), results: Map.new() })
-        for member in members {
-            let resolved = srv.pm.resolve(member.clone(), url.clone(), srv.outbounds)
-            let ob = resolved.0
-            let in_flight = start_probe(mut srv, mut poll, ob, url.clone(), timeout, 0, gid, member.clone())
-            if !in_flight {
-                let d = srv.pm.delay_of(ob.name)
-                finish_group_probe(mut srv, mut poll, gid, member.clone(), d)
-            }
-        }
+        let gid = start_group_probes(mut srv, mut poll, members, url, timeout, s.id)
         let done = if srv.group_delays.get_view(gid) is .Some(g) { g.remaining == 0 } else { true }
         if done {
             let held = srv.group_delays.remove(gid)
@@ -851,6 +885,34 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if method == "GET" && path == "/providers/proxies" {
         return http_reply(mut s, 200, "OK", providers_proxies_json(srv))
+    }
+    if method == "GET" && path.starts_with("/providers/proxies/") {
+        let rest = path[19..]
+        if rest.ends_with("/healthcheck") {
+            let name = url_decode(rest[0..(rest.len() - 12)])
+            let .Some(key) = find_proxy_provider_key(srv, name) else {
+                return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy provider not found\"}")
+            }
+            let members: Vec<str> = srv.cfg.proxy_provider_members.get_cloned(key) ?? []
+            if members.len() == 0 {
+                return http_reply(mut s, 503, "Service Unavailable", "{\"message\":\"empty provider\"}")
+            }
+            let url = query_param_str(query, "url") ?? ""
+            if url.len() > 0 && parse_probe_http_url(url) is .None {
+                return http_reply(mut s, 400, "Bad Request", "{\"message\":\"invalid probe url\"}")
+            }
+            let timeout = query_param_u64(query, "timeout", 5000)
+            let _ = start_group_probes(mut srv, mut poll, members, url, timeout, 0)
+            return http_reply(mut s, 204, "No Content", "")
+        }
+        let name = url_decode(rest)
+        let .Some(key) = find_proxy_provider_key(srv, name) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy provider not found\"}")
+        }
+        let .Some(body) = proxy_provider_json(srv, key) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"proxy provider not found\"}")
+        }
+        return http_reply(mut s, 200, "OK", body)
     }
     if method == "PUT" && path.starts_with("/providers/proxies/") {
         let name = url_decode(path[19..])
@@ -882,6 +944,17 @@ pub fn api_respond(mut srv: Server, mut poll: std.sys.Poller, mut s: Session) ->
     }
     if method == "GET" && path == "/providers/rules" {
         return http_reply(mut s, 200, "OK", providers_rules_json(srv))
+    }
+    if method == "GET" && path.starts_with("/providers/rules/") {
+        let name = url_decode(path[17..])
+        let .Some(key) = find_rule_provider_key(srv, name) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"rule provider not found\"}")
+        }
+        let .Some(p) = srv.rules.providers.get_view(key) else {
+            return http_reply(mut s, 404, "Not Found", "{\"message\":\"rule provider not found\"}")
+        }
+        let body = rule_provider_object_json(srv, key, p.behavior, rule_provider_count(p))
+        return http_reply(mut s, 200, "OK", body)
     }
     if method == "PUT" && path.starts_with("/providers/rules/") {
         let name = url_decode(path[17..])

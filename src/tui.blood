@@ -93,6 +93,7 @@ pub struct TuiSubInfo {
 pub struct TuiProviderMember {
     pub name: str = ""
     pub type: str = ""
+    pub delay: u64 = 0
 }
 
 @derive(std.Json)
@@ -324,11 +325,17 @@ priv fn refresh(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
                 } else {
                     ""
                 }
+                let total = pp.proxies.len()
+                let up = 0u64
+                for m in pp.proxies {
+                    if m.delay > 0 { up += 1 }
+                }
+                let health = if up > 0 { "  ${up}/${total} up" } else { "" }
                 rows.push(TuiProviderRow {
                     name: if pp.name.len() > 0 { pp.name.clone() } else { k.clone() },
                     is_proxy: true,
                     vehicle: pp.vehicleType.clone(),
-                    detail: "${pp.proxies.len()} proxies${quota}",
+                    detail: "${total} proxies${quota}${health}",
                 })
             }
         }
@@ -418,6 +425,25 @@ priv fn action_probe(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
     st.force = true
 }
 
+priv fn action_healthcheck(mut st: TuiState) needs { std.sys.Net, std.sys.Dns } {
+    if st.tab != 5 {
+        return
+    }
+    if st.sel >= st.providers.len() {
+        return
+    }
+    let row = st.providers[st.sel]
+    if !row.is_proxy {
+        st.message = "rule providers have no health check"
+        st.force = true
+        return
+    }
+    let path = "/providers/proxies/${tui_url_encode(row.name.clone())}/healthcheck"
+    let ok = api_ok(st.api, st.secret, "GET", path, "")
+    st.message = if ok { "healthcheck started for ${row.name}" } else { "healthcheck failed for ${row.name}" }
+    st.force = true
+}
+
 priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns } {
     if key == 'q' { st.quit = true; return }
     if key == 9 { st.tab = (st.tab + 1u8) % 6u8; st.sel = 0; st.force = true; return }
@@ -426,6 +452,7 @@ priv fn handle_key(mut st: TuiState, key: u8) needs { std.sys.Net, std.sys.Dns }
     if key == 'k' { if st.sel > 0 { st.sel -= 1 }; st.force = true; return }
     if key == 'r' { st.force = true; return }
     if key == 't' && st.tab == 1 { action_probe(mut st); return }
+    if key == 'h' && st.tab == 5 { action_healthcheck(mut st); return }
     if key == 'u' && st.tab == 5 { action_enter(mut st); return }
     if key == 'm' { action_mode(mut st); return }
     if key == 13 || key == 10 { action_enter(mut st); return }
@@ -498,7 +525,7 @@ priv fn render(st: TuiState) -> Vec<str> {
         if st.providers.len() == 0 { lines.push("(no proxy or rule providers configured)") }
     }
     while lines.len() < st.rows - 1 { lines.push("") }
-    lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | t test | d/D close | m mode | r refresh  ${st.message}", w))
+    lines.push(tui_fit("q quit | Tab/1-6 tabs | j/k move | Enter select/update | h healthcheck | t test | d/D close | m mode | r refresh  ${st.message}", w))
     lines
 }
 
@@ -581,10 +608,11 @@ pub fn run_tui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys
 }
 
 test "tui decodes providers with subscriptionInfo and renders Providers tab" {
-    let pjson = r#"{"providers":{"airport":{"name":"airport","vehicleType":"HTTP","proxies":[{"name":"hk1","type":"Shadowsocks"}],"subscriptionInfo":{"Upload":1024,"Download":2048,"Total":1048576,"Expire":1893456000}}}}"#
+    let pjson = r#"{"providers":{"airport":{"name":"airport","vehicleType":"HTTP","proxies":[{"name":"hk1","type":"Shadowsocks","delay":25}],"subscriptionInfo":{"Upload":1024,"Download":2048,"Total":1048576,"Expire":1893456000}}}}"#
     let pp = std.json.decode<TuiProxyProviders>(pjson) ?? TuiProxyProviders {}
     let .Some(ap) = pp.providers.get_cloned("airport") else { assert false; return }
     assert ap.vehicleType == "HTTP" && ap.proxies.len() == 1 && ap.subscriptionInfo.Total == 1048576
+    assert ap.proxies[0].delay == 25
 
     let rjson = r#"{"providers":{"ads":{"name":"ads","vehicleType":"File","behavior":"domain","ruleCount":42}}}"#
     let rp = std.json.decode<TuiRuleProviders>(rjson) ?? TuiRuleProviders {}

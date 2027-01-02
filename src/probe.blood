@@ -153,9 +153,11 @@ priv fn finish_group_probe(mut srv: Server, mut poll: std.sys.Poller, gid: u64, 
     let .Some(g) = held else { return }
     g.results.insert(member.clone(), delay)
     if g.remaining > 0 { g.remaining -= 1 }
-    if g.remaining == 0 && srv.sessions.contains(g.api_session_id) {
-        let body = group_delay_body(g.results)
-        finish_api_probe(mut srv, mut poll, g.api_session_id, 200, "OK", body)
+    if g.remaining == 0 {
+        if g.api_session_id != 0 && srv.sessions.contains(g.api_session_id) {
+            let body = group_delay_body(g.results)
+            finish_api_probe(mut srv, mut poll, g.api_session_id, 200, "OK", body)
+        }
     } else {
         srv.group_delays.insert(gid, g)
     }
@@ -520,6 +522,26 @@ pub fn start_probe(mut srv: Server, mut poll: std.sys.Poller, ob: Outbound, url:
             true
         },
     }
+}
+
+/// Start one probe per group/provider member and aggregate the results under a
+/// fresh group id. A non-zero `api_session_id` receives the JSON body once all
+/// probes finish; `0` is a fire-and-forget background batch (provider health
+/// checks), whose results stay visible through the proxy delay history.
+pub fn start_group_probes(mut srv: Server, mut poll: std.sys.Poller, members: Vec<str>, url: str, timeout_ms: u64, api_session_id: u64) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.os.Libc } {
+    let gid = srv.probes.next_group
+    srv.probes.next_group += 1
+    srv.group_delays.insert(gid, GroupDelay { api_session_id: api_session_id, remaining: members.len(), results: Map.new() })
+    for member in members {
+        let resolved = srv.pm.resolve(member.clone(), url.clone(), srv.outbounds)
+        let ob = resolved.0
+        let in_flight = start_probe(mut srv, mut poll, ob, url.clone(), timeout_ms, 0, gid, member.clone())
+        if !in_flight {
+            let d = srv.pm.delay_of(ob.name)
+            finish_group_probe(mut srv, mut poll, gid, member.clone(), d)
+        }
+    }
+    gid
 }
 
 /// Handle a readable/writable/error event on an active probe socket.
