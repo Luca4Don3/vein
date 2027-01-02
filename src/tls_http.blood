@@ -164,13 +164,20 @@ pub fn https_get(host: str, port: u16, path: str, ca_path: str) -> Option<Vec<u8
 }
 
 priv fn https_body(raw: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if header_end(raw) is .Some(end) {
-        for i in end..raw.len() { out.push(raw[i]) }
-    } else {
-        for i in 0..raw.len() { out.push(raw[i]) }
+    let .Some(end) = header_end(raw) else { return [] }
+    let payload = raw[end..]
+    if http_header_has_token(raw, "transfer-encoding", "chunked") {
+        let decoded = decode_chunked(payload)
+        let .Some(body) = decoded else { return [] }
+        return body
     }
-    out
+    let out = std.bytes.Bytes.with_capacity(payload.len())
+    if http_content_length(raw) is .Some(length) && length <= payload.len() {
+        out.push_bytes(payload[0..length])
+    } else {
+        out.push_bytes(payload)
+    }
+    out.into_vec()
 }
 
 

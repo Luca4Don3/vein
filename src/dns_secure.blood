@@ -228,6 +228,13 @@ priv fn parse_doh(raw: [u8], final: bool) -> HttpDnsStep {
     if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
         return .Bad
     }
+    if http_header_has_token(raw, "transfer-encoding", "chunked") {
+        match decode_chunked_prefix(raw[end..], final) {
+            .Done { body, consumed: _ } => return .Done { body: body },
+            .NeedMore => return .NeedMore,
+            .Bad => return .Bad,
+        }
+    }
     let content_len: i64 = -1
     for i in 1..lines.len() {
         let line = lines[i]

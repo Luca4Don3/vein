@@ -63,6 +63,110 @@ pub fn header_end(buf: [u8]) -> Option<u64> {
     }
 }
 
+/// Result of an incremental HTTP/1.1 chunked-body decode.
+pub enum ChunkedResult {
+    NeedMore
+    Bad
+    Done { body: Vec<u8>, consumed: u64 }
+}
+
+/// Case-insensitive HTTP header token test, e.g. `Transfer-Encoding: chunked`.
+pub fn http_header_has_token(raw: [u8], header: str, token: str) -> bool {
+    let .Some(end) = header_end(raw) else { return false }
+    let head = bytes_text(raw[0..end])
+    for line in head.split("\r\n") {
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+        if colon == line.len() { continue }
+        if !eq_ignore_ascii(line[0..colon].trim(), header) { continue }
+        let value = line[(colon + 1)..].clone()
+        for part in value.split(",") {
+            if eq_ignore_ascii(part.trim(), token) { return true }
+        }
+    }
+    false
+}
+
+/// First `Content-Length` value in a raw HTTP response, if present.
+pub fn http_content_length(raw: [u8]) -> Option<u64> {
+    let .Some(end) = header_end(raw) else { return .None }
+    let head = bytes_text(raw[0..end])
+    for line in head.split("\r\n") {
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+        if colon == line.len() { continue }
+        if eq_ignore_ascii(line[0..colon].trim(), "content-length") {
+            let value = line[(colon + 1)..].trim()
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch { _ => .None }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn parse_chunk_size(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 || t.len() > 16 { return .None }
+    let value = 0u64
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let digit = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            return .None
+        }
+        if value > (0xffff_ffff_ffff_ffffu64 >> 4u64) { return .None }
+        value = (value << 4u64) | digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// Decode RFC 7230 chunked framing. `final` distinguishes a truncated body
+/// from one that can still grow; `consumed` includes the terminating trailer.
+pub fn decode_chunked_prefix(raw: [u8], final: bool) -> ChunkedResult {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    loop {
+        let .Some(line_end) = find_bytes(raw, [13, 10], pos) else {
+            return if final { .Bad } else { .NeedMore }
+        }
+        let line = bytes_text(raw[pos..line_end]).trim()
+        let semi = try { line.find(";")? } catch { std.NotFound { .. } => line.len() }
+        let size_opt = parse_chunk_size(line[0..semi])
+        let .Some(size) = size_opt else { return .Bad }
+        if size == 0 {
+            let trail = line_end + 2
+            loop {
+                let .Some(trail_end) = find_bytes(raw, [13, 10], trail) else {
+                    return if final { .Bad } else { .NeedMore }
+                }
+                if trail_end == trail {
+                    return .Done { body: out.into_vec(), consumed: trail_end + 2 }
+                }
+                trail = trail_end + 2
+            }
+        }
+        let data_start = line_end + 2
+        if size > raw.len() || data_start > raw.len() || raw.len() - data_start < size + 2 {
+            return if final { .Bad } else { .NeedMore }
+        }
+        let data_end = data_start + size
+        if raw[data_end] != 13u8 || raw[data_end + 1] != 10u8 { return .Bad }
+        out.push_bytes(raw[data_start..data_end])
+        pos = data_end + 2
+    }
+}
+
+/// Decode a complete chunked body, or `.None` when malformed/truncated.
+pub fn decode_chunked(raw: [u8]) -> Option<Vec<u8>> {
+    match decode_chunked_prefix(raw, true) {
+        .Done { body, consumed: _ } => .Some(body),
+        _ => .None,
+    }
+}
+
 test "SIMD header_end handles straddling 32-byte lane boundaries" {
     for pad_len in 0..70 {
         let buf = std.bytes.Bytes.with_capacity(pad_len + 8)
@@ -364,4 +468,38 @@ test "headerless CONNECT response parses" {
     let .Ok(rep) = r else { assert false; return }
     assert rep.status == 200
     assert rep.consumed == raw.len()
+}
+
+test "chunked bodies decode with extensions, trailers and binary data" {
+    let first = std.bytes.of_str("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
+    let .Some(body) = decode_chunked(first.view_of()) else { assert false; return }
+    assert bytes_text(body.view_of()) == "Wikipedia"
+
+    let second = std.bytes.of_str("4;foo=bar\r\n\r\nab\r\n0\r\nX-Sum: 1\r\n\r\n")
+    let .Some(binary) = decode_chunked(second.view_of()) else { assert false; return }
+    assert binary.len() == 4 && binary[0] == 13 && binary[1] == 10 && binary[2] == 'a' && binary[3] == 'b'
+}
+
+test "chunked decoder distinguishes truncation from malformed input" {
+    let partial = std.bytes.of_str("4\r\nWi")
+    match decode_chunked_prefix(partial.view_of(), false) {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    match decode_chunked_prefix(partial.view_of(), true) {
+        .Bad => (),
+        _ => assert false,
+    }
+    let bad = std.bytes.of_str("zz\r\n")
+    assert decode_chunked(bad.view_of()) is .None
+    let short = std.bytes.of_str("4\r\nabc")
+    assert decode_chunked(short.view_of()) is .None
+}
+
+test "HTTP response body metadata is case-insensitive" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\nContent-Length: 3\r\n\r\nabc")
+    assert http_header_has_token(raw.view_of(), "transfer-encoding", "chunked")
+    assert http_header_has_token(raw.view_of(), "transfer-encoding", "gzip")
+    assert !http_header_has_token(raw.view_of(), "transfer-encoding", "br")
+    assert http_content_length(raw.view_of()) is .Some(3)
 }

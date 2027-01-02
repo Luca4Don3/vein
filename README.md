@@ -348,9 +348,10 @@ Queries are rebuilt (transaction id, one question, RD) before forwarding, and
 the response id is restored before it is sent back. Other query types are
 forwarded unchanged. UDP uses the non-blocking event loop; DoT and DoH are
 blocking exchanges with an explicit `dns_ms` deadline, so an unreachable secure
-upstream can pause other traffic while it times out. DoH uses HTTP/1.1 POST and
-reads `Content-Length` or a close-delimited body; HTTP/2, HTTP/3 and chunked
-transfer encoding are not supported.
+upstream can pause other traffic while it times out. DoH uses HTTP/1.1 POST
+or RFC 8484 GET and decodes `Content-Length`, chunked, or close-delimited
+bodies; HTTP/2 and HTTP/3 are not supported. Remote proxy-provider fetches
+use the same chunked-aware HTTP client.
 
 ## Architecture
 
